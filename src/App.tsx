@@ -58,6 +58,7 @@ const GitScreen = lazy(() => import("./screens/GitScreen").then((m) => ({ defaul
 const MissionReview = lazy(() => import("./screens/MissionReview").then((m) => ({ default: m.MissionReview }))); // §13-3 W4
 const HistorySearch = lazy(() => import("./screens/HistorySearch").then((m) => ({ default: m.HistorySearch }))); // §4 W3
 const RoleLibrary = lazy(() => import("./screens/RoleLibrary").then((m) => ({ default: m.RoleLibrary })));
+const SharedFolder = lazy(() => import("./screens/SharedFolder").then((m) => ({ default: m.SharedFolder })));
 const Settings = lazy(() => import("./screens/Settings").then((m) => ({ default: m.Settings })));
 const TeamCasting = lazy(() => import("./screens/TeamCasting").then((m) => ({ default: m.TeamCasting })));
 const TeamComposition = lazy(() => import("./screens/TeamComposition").then((m) => ({ default: m.TeamComposition })));
@@ -336,6 +337,11 @@ export function App() {
       <Show when={overlay() === "roles"}>
         <ScreenOverlay title={t("역할 라이브러리")} icon="id-card">
           <RoleLibrary />
+        </ScreenOverlay>
+      </Show>
+      <Show when={overlay() === "shared"}>
+        <ScreenOverlay title={t("통합 관리 폴더")} icon="library">
+          <SharedFolder />
         </ScreenOverlay>
       </Show>
       <Show when={overlay() === "settings"}>

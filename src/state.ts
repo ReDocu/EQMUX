@@ -31,7 +31,7 @@ export type View =
 
 /** 전체 화면 팝업 (M25 확장) — NAV 도구 4종(임무·워크스페이스·역할·설정)이 전부 팝업이다.
  *  신호가 하나라서 동시에 하나만 열린다. 화면 전환(setView)은 열린 팝업을 닫는다. */
-export type OverlayKind = "explorer" | "connect" | "roles" | "settings";
+export type OverlayKind = "explorer" | "connect" | "roles" | "shared" | "settings";
 const [overlay, setOverlayRaw] = createSignal<OverlayKind | undefined>(undefined);
 export { overlay };
 /** 지금 팝업이 닫히기를 거부하는가 — 역할 라이브러리의 미저장 편집(B225). 막을 때 묻는 창은 건 쪽이 띄운다.

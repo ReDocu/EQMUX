@@ -183,3 +183,9 @@ export async function exportSessionScrollback(session: Session, personaName: str
   const r = await exportScrollback(session.workspaceId, session.id, `${name}-${stamp}.txt`);
   return r ? `${r.lines.toLocaleString()}줄 저장됨 — ${r.path}` : null;
 }
+
+/** 통합 관리 폴더 (`~/.eqmux/shared`) — EQMUX 전체가 함께 쓰는 양식지 · 참고문헌 폴더. 처음 부를 때 뼈대를 만든다 */
+export async function sharedDir(): Promise<string | undefined> {
+  if (!isTauri()) return undefined;
+  return invoke<string>("shared_dir").catch(() => undefined);
+}

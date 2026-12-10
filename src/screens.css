@@ -7593,3 +7593,16 @@ body[data-browser-side="left"] #eq-toasts {
     display: none;
   }
 }
+
+/* ── 통합 관리 폴더 팝업 (~/.eqmux/shared) — 탐색기(.msnp)를 그대로 담는다 ── */
+.shared-folder {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+}
+.shared-folder-note {
+  font-size: 11px;
+}

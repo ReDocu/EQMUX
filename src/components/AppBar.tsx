@@ -449,6 +449,17 @@ export function AppBar() {
           <Icon name="id-card" size={13} />
           <span class="tool-label">{t("역할")}</span>
         </button>
+        {/* 통합 관리 폴더 — EQMUX 전체가 함께 쓰는 양식지 · 참고문헌 폴더 (~/.eqmux/shared) */}
+        <button
+          class="tool"
+          aria-label={t("통합")}
+          classList={{ active: overlay() === "shared" }}
+          title={t("통합 관리 폴더 — 양식지 · 참고문헌 (모든 워크스페이스 공통)")}
+          onClick={() => toggleOverlay("shared")}
+        >
+          <Icon name="library" size={13} />
+          <span class="tool-label">{t("통합")}</span>
+        </button>
         <button
           class="tool"
           aria-label={t("설정")}

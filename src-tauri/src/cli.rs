@@ -700,7 +700,7 @@ fn prompt_context(role_path: &str, agent: &str) -> Option<String> {
 }
 
 /// 저장소 경계 (사용자 결정 2026-11-03, 읽기 허용 2026-11-21) — `eqmux _guard`는 쓰기 도구의 PreToolUse 훅이다.
-/// 배정된 저장소(EQMUX_REPO) 밖은 읽기만 된다 — Read·Grep·Glob은 어디든 통과하고, 밖을 고치는
+/// 배정된 저장소(EQMUX_REPO) 밖은 읽기와 안으로 복사만 된다(복사 허용 2026-12-10 — copy_dest) — Read·Grep·Glob은 어디든 통과하고, 밖을 고치는
 /// Edit·Write는 거부한다. 앱을 거치지 않으므로 앱이 바쁘거나(BUSY) 꺼져 있어도 판정이 같다.
 /// 엔진 자기 작업 폴더(큰 출력 파일·계획·스크래치)와 임시 폴더는 쓰기도 열어 둔다 — 막으면 Claude Code가
 /// 제 일을 못 한다. macOS Claude Code의 작업 폴더는 $TMPDIR이 아니라 /tmp/claude-<uid> 아래다 (B333).
@@ -719,6 +719,10 @@ fn guard_main() -> i32 {
     let claude = std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_else(|_| format!("{home}/.claude"));
     // 늘 열어 두는 곳 — 엔진 작업 폴더와 임시 폴더. 쓰기도 된다
     let mut allow = vec![format!("{claude}/projects"), format!("{claude}/plans"), std::env::temp_dir().to_string_lossy().into_owned()];
+    // 통합 관리 폴더 (~/.eqmux/shared) — 모든 워크스페이스가 함께 쓰는 양식지 · 참고문헌. 어느 세션이든 고친다
+    if !home.is_empty() {
+        allow.push(crate::shared::dir_in(std::path::Path::new(&home)).to_string_lossy().into_owned());
+    }
     let mut sys: Vec<String> = if cfg!(windows) {
         ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "LOCALAPPDATA", "APPDATA"]
             .iter()
@@ -855,6 +859,13 @@ impl Scan {
 
 fn push_token<'a>(out: &mut Vec<(&'a str, bool)>, w: &'a str, run: bool) {
     out.push((w, run));
+    // 쓸 곳을 받는 짧은 옵션에 붙은 경로 (`cp -t/밖` · `sort -o/밖` · `gcc -o/밖`) — 낱말이 `-`로 시작해 경로로
+    // 보이지 않았다. -o · -t만 본다 — `-I/usr/local/include` · `-L/opt/homebrew/lib`는 읽는 자리라 걸면 빌드가 막힌다
+    if let Some(glued) = w.strip_prefix("-o").or_else(|| w.strip_prefix("-t")) {
+        if path_start(glued) {
+            out.push((glued, run));
+        }
+    }
     if !path_start(w) {
         out.extend(
             w.split(|c: char| c.is_whitespace() || "'\"(),;=[]".contains(c)).filter(|t| !t.is_empty()).map(|t| (t, run)),
@@ -995,7 +1006,10 @@ fn seg_read_only(seg: &[String], ps: bool) -> bool {
     let Some(v) = seg.get(i) else { return true }; // `$x = (…)` — 괄호 안은 다음 단계가 본다
     let args = &seg[i + 1..];
     let name = cmd_name(v);
-    let has = |f: &[&str]| args.iter().any(|a| f.iter().any(|x| a == x || a.starts_with(&format!("{x}="))));
+    // 두 글자 짧은 옵션은 값이 붙은 꼴(`-o/밖`)도 같은 옵션이다
+    let has = |f: &[&str]| {
+        args.iter().any(|a| f.iter().any(|x| a == x || a.starts_with(&format!("{x}=")) || (x.len() == 2 && !x.starts_with("--") && a.starts_with(x))))
+    };
     // 짧은 옵션 묶음(`-ld`)에 이 글자가 있는가
     let short = |c: &[char]| args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(c));
     match name.as_str() {
@@ -1021,6 +1035,113 @@ fn seg_read_only(seg: &[String], ps: bool) -> bool {
         n if n.starts_with('.') && !n.ends_with('(') => args.is_empty(),
         _ if v.starts_with('$') => ps && !v.ends_with('('),
         n => READ_VERBS.contains(&n),
+    }
+}
+
+/// 디렉터리를 옮기는 명령 — 뒤 단계의 상대 경로가 다른 곳을 가리키게 된다
+fn seg_changes_dir(seg: &[String]) -> bool {
+    seg.get(verb_at(seg)).is_some_and(|v| {
+        matches!(cmd_name(v).as_str(), "cd" | "pushd" | "popd" | "set-location" | "sl" | "push-location" | "pop-location" | "chdir")
+    })
+}
+
+/// 밖 → 안 복사 (사용자 결정 2026-12-10) — 이 단계가 순수한 복사 명령이면 받는 곳(대상) 낱말을 돌려준다.
+/// 가져오는 쪽(원본)은 어디든 되고, 대상이 안인지는 부르는 쪽이 본다. 원본을 건드리는 것(mv·rsync
+/// --remove-source-files)과 링크를 만드는 것(cp -l·-s — 안의 링크를 고치면 밖의 원본이 바뀐다)은 복사로 치지 않는다.
+/// 대상을 확실히 가를 수 없으면(모르는 옵션 · 변수 · 원격) None — 그러면 평소 판정(밖은 읽기만)으로 간다
+fn copy_dest(seg: &[String], ps: bool) -> Option<&str> {
+    let v = verb_at(seg);
+    let name = cmd_name(seg.get(v)?);
+    let args = &seg[v + 1..];
+    let dest = if ps && matches!(name.as_str(), "copy-item" | "cpi" | "copy" | "cp") {
+        ps_copy_dest(args)?
+    } else if !ps && name == "cp" {
+        cp_dest(args)?
+    } else {
+        return None;
+    };
+    // 변수 · 명령 치환 · 와일드카드로 대상이 바뀌면 판정할 수 없다
+    // `~사용자` 꼴은 다른 사용자의 홈으로 풀린다 — norm_path는 `~`·`~/`만 안다
+    let other_home = dest.starts_with('~') && !(dest == "~" || dest.starts_with("~/") || dest.starts_with("~\\"));
+    (!dest.is_empty() && !other_home && !dest.contains(['$', '`', '%', '*', '?', '{'])).then_some(dest)
+}
+
+/// `cp [옵션] 원본… 대상` / `cp -t 대상 원본…` — GNU · BSD cp. 값을 받는 옵션은 -t · -S · --target-directory · --suffix
+fn cp_dest(args: &[String]) -> Option<&str> {
+    let mut target: Option<&str> = None;
+    let mut pos: Vec<&str> = Vec::new();
+    let mut it = args.iter().map(String::as_str);
+    let mut opts = true;
+    while let Some(a) = it.next() {
+        if !opts || a == "-" || !a.starts_with('-') {
+            pos.push(a);
+        } else if a == "--" {
+            opts = false;
+        } else if let Some(long) = a.strip_prefix("--") {
+            let (k, val) = long.split_once('=').map_or((long, None), |(k, v)| (k, Some(v)));
+            match k {
+                "link" | "symbolic-link" => return None,
+                "target-directory" => target = Some(val.or_else(|| it.next())?),
+                "suffix" => {
+                    if val.is_none() {
+                        it.next()?;
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            // 짧은 옵션 묶음 — `-rt 대상` · `-tDIR` · `-S .bak`
+            let flags = &a[1..];
+            for (i, c) in flags.char_indices() {
+                match c {
+                    'l' | 's' => return None,
+                    't' | 'S' => {
+                        let rest = &flags[i + 1..];
+                        let val = if rest.is_empty() { it.next()? } else { rest };
+                        if c == 't' {
+                            target = Some(val);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    match target {
+        Some(t) if !pos.is_empty() => Some(t),
+        None if pos.len() >= 2 => pos.last().copied(),
+        _ => None,
+    }
+}
+
+/// PowerShell `Copy-Item [-Path] 원본 [-Destination] 대상` — 아는 매개변수만 받는다. -ToSession(원격)은 거부
+fn ps_copy_dest(args: &[String]) -> Option<&str> {
+    let mut dest: Option<&str> = None;
+    let mut pos: Vec<&str> = Vec::new();
+    let mut it = args.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        if !a.starts_with('-') {
+            pos.push(a);
+            continue;
+        }
+        let (k, val) = a[1..].split_once(':').map_or((&a[1..], None), |(k, v)| (k, Some(v)));
+        let k = k.to_lowercase();
+        let is = |full: &str, min: usize| k.len() >= min && full.starts_with(k.as_str());
+        if is("destination", 3) {
+            dest = Some(val.or_else(|| it.next())?);
+        } else if is("path", 1) || is("literalpath", 2) || is("filter", 2) || is("include", 2) || is("exclude", 2) {
+            if val.is_none() {
+                it.next()?; // 원본 쪽 값 — 어디든 된다
+            }
+        } else if !(is("recurse", 1) || is("force", 2) || is("container", 1) || is("passthru", 2)) {
+            return None; // -ToSession · -FromSession · -Credential … 모르면 판정하지 않는다
+        }
+    }
+    match dest {
+        Some(d) => (!pos.is_empty() || args.iter().any(|a| a.to_lowercase().starts_with("-p") || a.to_lowercase().starts_with("-l"))).then_some(d),
+        None if pos.len() == 2 => Some(pos[1]),
+        _ => None,
     }
 }
 
@@ -1099,9 +1220,15 @@ fn repo_guard(
             let cwd_out = !allowed(&real(base));
             let hit = scan.tokens().into_iter().find(|&(t, run)| outside(t, run)).map(|(t, _)| t.to_string());
             let hit = hit.or_else(|| cwd_out.then(|| base.to_string()))?;
-            // 밖이 걸렸다 — 모든 단계가 읽기이고 밖으로 가는 리다이렉트가 없으면 읽기로 통과
+            // 밖이 걸렸다 — 모든 단계가 읽기(또는 밖 → 안 복사)이고 밖으로 가는 리다이렉트가 없으면 통과.
+            // 복사는 대상이 안일 때만이다. 디렉터리를 옮기는 단계가 있으면 상대 대상이 어디인지 몰라 복사를 받지 않는다
+            let ps = tool == "PowerShell";
+            // 명령 치환(백틱 · `$(`)이 있으면 단계가 쪼개져 대상의 뒷부분이 안 보인다 — 복사를 받지 않는다
+            let raw_cmd = payload["tool_input"]["command"].as_str().unwrap_or_default();
+            let moves = scan.segs.iter().any(|s| seg_changes_dir(s)) || raw_cmd.contains('`') || raw_cmd.contains("$(");
+            let copy_in = |s: &[String]| !moves && copy_dest(s, ps).is_some_and(|d| !outside(d, false));
             let to_out = scan.redirects.iter().find(|r| outside(r, false) || (cwd_out && !path_start(r) && *r != "$null"));
-            if to_out.is_none() && scan.segs.iter().all(|s| seg_read_only(s, tool == "PowerShell")) {
+            if to_out.is_none() && scan.segs.iter().all(|s| seg_read_only(s, ps) || copy_in(s)) {
                 return None;
             }
             to_out.cloned().unwrap_or(hit)
@@ -1123,12 +1250,13 @@ fn repo_guard(
     let reason = if en {
         format!(
             "Blocked: {raw} is outside the assigned repository ({root}). Outside it you may only read \
-             (Read/Grep/Glob, cat, Get-Content, rg, git log …) — make changes only inside this repository."
+             (Read/Grep/Glob, cat, Get-Content, rg, git log …) or copy into this repository (cp/Copy-Item with \
+             the destination inside) — make changes only inside this repository or the shared folder ~/.eqmux/shared."
         )
     } else {
         format!(
-            "막음: {raw} 는 배정된 저장소({root}) 밖이다. 밖은 읽기만 된다(Read·Grep·Glob, cat·Get-Content·rg·git log 등) \
-             — 고치는 일은 이 저장소 안에서만 한다."
+            "막음: {raw} 는 배정된 저장소({root}) 밖이다. 밖은 읽기(Read·Grep·Glob, cat·Get-Content·rg·git log 등)와 \
+             이 저장소 안으로 복사(대상이 안인 cp·Copy-Item)만 된다 — 고치는 일은 이 저장소 안이나 통합 관리 폴더(~/.eqmux/shared)에서만 한다."
         )
     };
     Some(
@@ -1517,7 +1645,7 @@ mod tests {
         // 쓰기 도구는 밖이면 막는다
         for bad in ["/w/other/x.ts", "/w/apple/x.ts", "../../etc/passwd", "/w/app/../other", "~/.ssh/id_rsa", "/usr/lib/x"] {
             let out = call("Edit", fp(bad)).unwrap_or_else(|| panic!("{bad}가 통과했다"));
-            assert!(out.contains(r#""permissionDecision":"deny""#) && out.contains("읽기만 된다"), "{out}");
+            assert!(out.contains(r#""permissionDecision":"deny""#) && out.contains("안으로 복사"), "{out}");
         }
         assert!(call("NotebookEdit", serde_json::json!({ "notebook_path": "/w/other/a.ipynb" })).is_some());
         // Bash·PowerShell — 밖을 건드리지 않는 명령은 무엇이든, 밖을 건드리면 읽기 명령만
@@ -1601,6 +1729,94 @@ mod tests {
         }
         assert_eq!(crate::agent::repo_root(r"D:\w\app\.eqmux\worktrees\kai@w"), "D:/w/app");
         assert_eq!(crate::agent::repo_root("D:/w/app/"), "D:/w/app");
+    }
+
+    /// 밖 → 안 복사와 통합 관리 폴더 (사용자 결정 2026-12-10) — 대상이 안(저장소 · 통합 폴더)이면 원본은 어디든 된다.
+    /// 대상이 밖 · 원본을 옮김 · 링크 · 변수 대상 · 디렉터리 이동 뒤 상대 대상 · 원격 세션은 막는다
+    #[test]
+    fn repo_guard_copy_in_and_shared_folder() {
+        let (base, sys) = guard_dirs();
+        let mut allow = base.to_vec();
+        allow.push("/home/u/.eqmux/shared".into());
+        let yes = |_: &str| true;
+        let same = |p: &str| p.to_string();
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
+        let call = |tool: &str, input: serde_json::Value| {
+            let p = serde_json::json!({ "tool_name": tool, "tool_input": input, "cwd": "/w/app" });
+            repo_guard("/w/app", "/home/u", &allow, &sys, &fs, &p, false)
+        };
+        // 통합 관리 폴더는 쓰기 도구 · 명령 모두 된다. 그 옆(~/.eqmux의 다른 파일)은 아니다
+        let fp = |p: &str| serde_json::json!({ "file_path": p });
+        assert_eq!(call("Write", fp("~/.eqmux/shared/references/references.md")), None);
+        assert_eq!(call("Edit", fp("/home/u/.eqmux/shared/forms/report.md")), None);
+        assert!(call("Write", fp("/home/u/.eqmux/bus.sock")).is_some());
+        assert!(call("Write", fp("/home/u/.eqmux/shared-other/x")).is_some());
+        let bash = |cmd: &str| call("Bash", serde_json::json!({ "command": cmd }));
+        let ps = |cmd: &str| call("PowerShell", serde_json::json!({ "command": cmd }));
+        assert_eq!(bash("echo '- 새 항목' >> ~/.eqmux/shared/references/references.md"), None);
+        // 읽는 자리에 붙은 경로는 그대로 통과한다 — 빌드 명령이 막히면 안 된다
+        assert_eq!(bash("cc -I/usr/local/include -L/opt/homebrew/lib -o build/x x.c"), None);
+        // 밖 → 안 복사
+        for ok in [
+            "cp /w/other/a.md docs/",
+            "cp -r /w/other/forms ./forms",
+            "cp -rp ~/Desktop/other/x.md /w/app/x.md",
+            "cp -t docs /w/other/a.md /w/other/b.md",
+            "cp --target-directory=docs /w/other/a.md",
+            "cp -S .bak /w/other/a.md a.md",
+            "cp -- /w/other/-odd.md docs/",
+            "cp /w/other/form.md ~/.eqmux/shared/forms/", // 다른 프로젝트 → 통합 폴더
+            "diff /w/other/a.md a.md || cp /w/other/a.md a.md",
+        ] {
+            assert_eq!(bash(ok), None, "{ok}");
+        }
+        for ok in [
+            r#"Copy-Item "D:\w\other.md" -Destination docs"#,
+            "Copy-Item -Path /w/other/forms -Destination ./forms -Recurse -Force",
+            "cpi /w/other/a.md docs/a.md",
+            "copy /w/other/a.md docs",
+            "Copy-Item -LiteralPath /w/other/a.md -Dest:docs",
+        ] {
+            assert_eq!(ps(ok), None, "{ok}");
+        }
+        for bad in [
+            "cp docs/a.md /w/other/",                  // 안 → 밖
+            "cp /w/other/a.md /w/third/",              // 밖 → 밖
+            "cp -t /w/other docs/a.md",
+            "cp /w/other/a.md docs/ /w/other/b",       // 마지막 낱말이 대상이다
+            "cp -l /w/other/a.md a.md",                // 하드 링크 — 안을 고치면 밖이 바뀐다
+            "cp -s /w/other/a.md a.md",
+            "cp --link /w/other/a.md a.md",
+            "cp /w/other/a.md $HOME/x",                // 변수 대상
+            "cp /w/other/a.md $(echo /w/other)/b",
+            "cp /w/other/a.md docs/`echo ../../other`/b", // 백틱이 단계를 쪼개 대상 뒷부분이 숨는다
+            "cp /w/other/a.md ~root/x",                // 다른 사용자의 홈
+            "cp -t/w/other docs/a.md",                 // 옵션에 붙은 경로
+            "sort -o/w/other/x a",
+            "gcc -o/w/other/x a.c",
+            "cd /w/other && cp a.md b.md",             // 디렉터리 이동 뒤 상대 대상
+            "cd docs && cp /w/other/a.md x.md",
+            "mv /w/other/a.md docs/",                  // 원본을 옮긴다
+            "rsync -a --remove-source-files /w/other/ docs/",
+            "cp /w/other/a.md docs/ && rm -rf /w/other",
+            "cp /w/other/a.md docs/ > /w/other/log",
+            "cp /w/other/a.md",                        // 대상 없음
+            // 밖 경로가 섞인 명령의 다른 단계는 읽기여야 한다 — 풀면 `d=/w/other; rm -rf $d`가 샌다. mkdir은 따로 돌린다
+            "mkdir -p docs/ref && cp /w/other/a.md docs/ref/",
+        ] {
+            assert!(bash(bad).is_some(), "{bad}가 통과했다");
+        }
+        for bad in [
+            "Copy-Item docs/a.md -Destination /w/other",
+            "Copy-Item /w/other/a.md -Destination docs -ToSession $s",
+            "Copy-Item /w/other/a.md -Destination $env:USERPROFILE",
+            "Move-Item /w/other/a.md docs",
+        ] {
+            assert!(ps(bad).is_some(), "{bad}가 통과했다");
+        }
+        // 작업 폴더가 밖이면 상대 대상은 밖이다
+        let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "cp /w/other/a.md b.md" }, "cwd": "/w/other" });
+        assert!(repo_guard("/w/app", "/home/u", &allow, &sys, &fs, &p, false).is_some());
     }
 
     /// 시험용 경계 — 쓰기도 되는 곳(엔진·임시·/dev/null)과 도구가 사는 곳

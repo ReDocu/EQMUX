@@ -5,6 +5,12 @@ export const dict: Record<string, string> = {
   "임무 · 파일 탐색기": "Missions · File explorer",
   "워크스페이스 연결": "Workspace connection",
   "역할 라이브러리": "Role Library",
+  "통합 관리 폴더": "Shared Folder",
+  "통합": "Shared",
+  "통합 관리 폴더 — 양식지 · 참고문헌 (모든 워크스페이스 공통)": "Shared folder — templates · references (common to all workspaces)",
+  "모든 워크스페이스가 함께 쓰는 폴더입니다 — 양식지는 forms/, 참고문헌은 references/, 표기 규칙은 style.md에 둡니다.":
+    "A folder shared by every workspace — templates in forms/, references in references/, style rules in style.md.",
+  "통합 관리 폴더를 만들지 못했습니다": "Could not create the shared folder",
   "워크스페이스 닫기 (세션은 백그라운드 유지)": "Close workspace (sessions stay in the background)",
   "임무 배정 — 전체 화면 팝업": "Mission assignment — fullscreen popup",
   "기록": "History",

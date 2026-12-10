@@ -37,7 +37,14 @@ export const [editorGuard, setEditorGuard] = createSignal(false);
 /** 다른 패널이 이 탭에서 파일 하나를 골라 열게 한다 (B242 — 문서 탭의 .md 아닌 상대 링크). 받으면 비운다 */
 export const [explorerPick, setExplorerPick] = createSignal<string | undefined>(undefined);
 
-export function MissionExplorerTab() {
+/** 탐색기가 다룰 고정 루트 — 통합 관리 폴더처럼 워크스페이스가 아닌 폴더 (임무 · git 기능은 끈다) */
+export interface ExplorerRoot {
+  id: string;
+  path: string;
+  label: string;
+}
+
+export function MissionExplorerTab(props: { root?: ExplorerRoot; onUnsaved?: (unsaved: boolean) => void } = {}) {
   const [sel, setSel] = createSignal<FsNode | undefined>(undefined);
   // 트리 행 우클릭 (0.5 바로 가기) — 폴더는 그 폴더, 파일은 선택된 채로 탐색기에서 연다
   const [rowMenu, setRowMenu] = createSignal<{ x: number; y: number; rel: string } | undefined>(undefined);
@@ -53,7 +60,8 @@ export function MissionExplorerTab() {
   // 스코프 — 현재 워크스페이스 문맥(단일 소스)이 우선이다. 전역 세션 선택이 스코프를 끌고
   // 다니면 A에서 세션을 고른 뒤 B 탭에 와도 A의 트리가 보인다. 세션 폴백은 워크스페이스
   // 문맥이 아예 없을 때(첫 실행 관제 화면)만. "첫 등록" 폴백은 폐기.
-  const ws = () => {
+  const ws = (): { id: string; path: string; branch?: string } | undefined => {
+    if (props.root) return props.root;
     tick();
     const scoped = scopeWorkspace();
     if (scoped && !scoped.pathMissing) return scoped;
@@ -99,7 +107,7 @@ export function MissionExplorerTab() {
     // 미리보기도 같이 — 편집 중이면 편집기를 건드리지 않는다
     createEffect(
       on(
-        () => panelTab() === "files",
+        () => !props.root && panelTab() === "files",
         (shown) => {
           if (!shown) return;
           void loadTree();
@@ -111,7 +119,7 @@ export function MissionExplorerTab() {
     );
     createEffect(
       on(explorerPick, (rel) => {
-        if (!rel) return;
+        if (!rel || props.root) return; // 문서 탭의 요청은 워크스페이스 탐색기 몫이다 — 통합 폴더 팝업이 가로채지 않는다
         setExplorerPick(undefined);
         pick({ name: rel.split("/").pop() ?? rel, rel, depth: 0, dir: false });
       }),
@@ -202,9 +210,11 @@ export function MissionExplorerTab() {
   const [editMtime, setEditMtime] = createSignal<number | undefined>(undefined); // 충돌 감지 기준
   const [pendingSwitch, setPendingSwitch] = createSignal<string | undefined>(undefined);
   // 오버레이 ESC 가드 — 편집 중 + 미저장일 때만 닫기를 막는다
-  createEffect(() => setEditorGuard(editing() !== undefined && dirty()));
+  // 고정 루트(통합 관리 폴더)는 사이드 패널과 따로 열리므로 전역 표식 대신 제 콜백으로 알린다
+  const markUnsaved = (v: boolean) => (props.root ? props.onUnsaved?.(v) : setEditorGuard(v));
+  createEffect(() => markUnsaved(editing() !== undefined && dirty()));
   // 패널을 [버리고 닫기]로 내리면 표식도 끈다 — 남으면 다시 연 패널(파일 탭 미방문)의 닫기가 헛되이 물었다
-  onCleanup(() => setEditorGuard(false));
+  onCleanup(() => markUnsaved(false));
   // 선택이 만들어진 워크스페이스 (B200) — 파일 조작은 지금 탭(ws)이 아니라 이 워크스페이스에 한다
   const [selWs, setSelWs] = createSignal<ReturnType<typeof ws>>(undefined);
   const opWs = () => (sel() ? selWs() : ws());
@@ -240,7 +250,8 @@ export function MissionExplorerTab() {
     setNameMode(kind);
   };
 
-  const isMissionFile = (rel: string) => rel.startsWith(".eqmux/missions/");
+  // 임무는 워크스페이스에만 있다 — 고정 루트(통합 폴더)에서 같은 경로는 그냥 파일이다
+  const isMissionFile = (rel: string) => !props.root && rel.startsWith(".eqmux/missions/");
 
   const submitName = async () => {
     const target = opWs();
@@ -345,7 +356,7 @@ export function MissionExplorerTab() {
   // 임무 파일이면 실측 임무 데이터로 구조화 미리보기 (파일이 원본 — 목록도 파일 실측이다)
   const missionOf = (rel?: string) => {
     tick();
-    if (!rel) return undefined;
+    if (!rel || props.root) return undefined;
     return backend.listMissions().find((m) => m.file === rel);
   };
   const personaName = (sid: string) => {
@@ -380,10 +391,19 @@ export function MissionExplorerTab() {
           사이드 패널 코드 그룹 [git | 파일 | 문서]의 "파일" 탭에 들어가 그 탭 이름이 제목이라 제목 줄은 두지 않는다 (0.6 결정 21) */}
       <div class="msnp-bar">
         <span class="msnp-status-dot" />
-        <span class="msnp-target">
-          {persona()?.name ?? t("세션 없음")} · {jobName(job())}
-        </span>
-        <span class="badge blue mono">⎇ {ws()?.branch ?? "—"}</span>
+        <Show
+          when={props.root}
+          fallback={
+            <>
+              <span class="msnp-target">
+                {persona()?.name ?? t("세션 없음")} · {jobName(job())}
+              </span>
+              <span class="badge blue mono">⎇ {ws()?.branch ?? "—"}</span>
+            </>
+          }
+        >
+          {(r) => <span class="msnp-target">{r().label}</span>}
+        </Show>
         <span class="msnp-path mono muted" title={ws()?.path}>
           {ws()?.path ?? t("워크스페이스 없음")}
         </span>
@@ -467,7 +487,7 @@ export function MissionExplorerTab() {
                     },
                   ],
                   // §17 W5 — 파일이면 git 화면의 파일 히스토리 · blame으로 연다 (팝업은 setView가 닫는다)
-                  ...(tree().find((n) => n.rel === m().rel)?.dir
+                  ...(props.root || tree().find((n) => n.rel === m().rel)?.dir
                     ? []
                     : [
                         [
@@ -682,7 +702,7 @@ export function MissionExplorerTab() {
             {t("파일 우선 · 삭제는 휴지통 · .git 불가침")}
           </div>
         </div>
-        <div style={{ display: "flex", gap: "6px" }}>
+        <div style={{ display: "flex", gap: "6px" }} hidden={!!props.root}>
           {/* 임무 팝업 열기 — 팝업은 이제 임무만 그린다 (0.6 결정 21).
               워크스페이스 문맥이 있을 때만 — 없으면 toggleExplorer가 파일 패널로 착지한다 */}
           <button class="btn" disabled={!scopeWorkspace()} onClick={() => toggleExplorer("missions")}>

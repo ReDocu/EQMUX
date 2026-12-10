@@ -71,6 +71,7 @@ function buildItems(): JumpItem[] {
       : []),
     ["설정", () => void setOverlay("settings")],
     ["역할 라이브러리", () => void setOverlay("roles")],
+    ["통합 관리 폴더", () => void setOverlay("shared")],
     ["단축키", () => (setSettingsCat("keys"), void setOverlay("settings"))],
   ];
   for (const [label, run, sub] of screens) items.push({ id: `v:${label}`, kind: "screen", label: t(label), sub, run });
