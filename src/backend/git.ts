@@ -1,5 +1,5 @@
 // git 패널 · git 화면 브리지 (PRD H · §17). 읽기는 실측 그대로다.
-// 쓰기(§17 G7′)는 gitRun 하나로만 간다 — 사람이 git 화면 · 패널에서 누를 때만 부르고, Rust가
+// 쓰기(§17 G7′)는 gitRun 하나로만 간다 — 사람이 git 화면 · 패널 · 관제 레일에서 누를 때만 부르고, Rust가
 // 허용 목록(gitx.rs check_args)으로 한 번 더 거른다. 에이전트 · 메시지 · 자동 규칙은 부르지 않는다.
 import { invoke } from "@tauri-apps/api/core";
 import { createSignal } from "solid-js";
@@ -34,7 +34,7 @@ export async function gitOverview(wsPath: string): Promise<GitOverview | undefin
   return invoke<GitOverview>("git_overview", { wsPath }).catch(() => undefined);
 }
 
-// ── 워크트리 목록 (관제 레일 표시 전용) — 생성·삭제·체크아웃은 하지 않는다 ──
+// ── 워크트리 목록 (관제 레일) — 생성은 세션 추가(ensureWorktree), 정리는 레일의 [정리]가 gitRun으로 한다 ──
 
 export interface WorktreeInfo {
   path: string;

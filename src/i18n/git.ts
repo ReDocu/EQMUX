@@ -318,6 +318,7 @@ export const dict: Record<string, string> = {
   "허용하지 않는 옵션: {a}": "Option not allowed: {a}",
   "허용하지 않는 refspec: {a}": "refspec not allowed: {a}",
   "허용하지 않는 stash 동작: {a}": "stash action not allowed: {a}",
+  "허용하지 않는 worktree 동작: {a}": "worktree action not allowed: {a}",
   "git {sub}에는 {r}가 필요합니다": "git {sub} needs {r}",
   "git 실행 실패: {e}": "Couldn't run git: {e}",
   "git 응답 없음 ({n}초 초과): git {args}": "git didn't respond (over {n}s): git {args}",

@@ -787,7 +787,7 @@ reader는 UTF-8 경계에서 잘린 꼬리(≤3 B)를 다음 read로 넘긴다(`
 - 등록부 `<root>/workspaces.json`: `[{id,name,path,remote?,branch?,last_used}]`. 변경 경로는 `load_strict`(깨진 파일이면 `Err`)를 써서 `[]`로 덮어쓰는 사고를 막는다. 저장은 `atomic_write`(`<파일명>.tmp` → `sync_all` → `rename`).
 - 최대 10개 동시 오픈은 **Rust가 강제하지 않는다**. 프런트 `mock.ts`의 `MAX_OPEN_WORKSPACES`가 막는다.
 - `git_within`: `git -c core.quotepath=off <args>`, `stdin=null`(자격증명 프롬프트로 멈추지 않게), stdout/stderr를 별도 스레드가 drain, 20 ms 폴링으로 `GIT_TIMEOUT = 60 s`(clone은 `GIT_TIMEOUT_LONG = 1 h`), `CREATE_NO_WINDOW`. `core.quotepath=off`가 없으면 한글 파일명이 8진수로 나와 파싱이 깨진다.
-- 워크트리: `<ws>/.eqmux/worktrees/<session>` + 브랜치 `eqmux/<name>`. `worktree_create`는 idempotent(`.git` 파일 존재 시 반환), `git worktree prune` 후 base를 **구체 커밋 해시로 먼저 해석**한다 — 이름을 그대로 넘기면 git의 DWIM이 `-b`를 이기고 공유 저장소에 원격 추적 브랜치를 몰래 만든다 (B42). 삭제 기능은 의도적으로 없다 (FR-E-64).
+- 워크트리: `<ws>/.eqmux/worktrees/<session>` + 브랜치 `eqmux/<name>`. `worktree_create`는 idempotent(`.git` 파일 존재 시 반환), `git worktree prune` 후 base를 **구체 커밋 해시로 먼저 해석**한다 — 이름을 그대로 넘기면 git의 DWIM이 `-b`를 이기고 공유 저장소에 원격 추적 브랜치를 몰래 만든다 (B42). 세션 제거 · 앱 동작으로는 지우지 않는다 — 사람이 관제 레일의 [정리]를 누를 때만 gitx 허용 목록의 `worktree remove`(강제 없음) · `branch -d`로 치운다 (FR-E-64 개정).
 - `ws_checkout`: `git checkout --end-of-options <branch>` → 실패 시 `-b`. `--`는 쓰지 않는다 (브랜치가 pathspec이 되어 파일을 복원해 버린다).
 
 ### 3.9 `team.rs` · `roles.rs` · `missions.rs` · `library.rs` — 파일 계약
@@ -2018,7 +2018,7 @@ updated: 2026-09-07 14:03
 - `layout.ts`·`settings.ts`는 로드 실패 시 저장을 시작하지 않는다.
 - `workspace::load_strict`는 깨진 등록부를 `[]`로 덮어쓰지 않는다.
 - 탐색기 삭제는 휴지통만. 이름 바꾸기는 같은 부모 안에서만. `.git`은 불가침.
-- 워크트리 삭제 기능은 없다 — 커밋 안 된 작업은 사람이 정리한다.
+- 워크트리 정리는 사람이 관제 레일의 [정리]로만 한다 (FR-E-64 개정 2026-12-16) — 세션 워크트리만, 그 안에서 도는 세션이 없을 때만. `git worktree remove`(강제 없이)라 고친 · 새 파일이 있거나 잠긴 워크트리는 git이 거절하고, 브랜치 `eqmux/<세션>`은 `branch -d`라 머지 안 된 커밋이 있으면 남는다. 커밋 안 된 작업은 지우지 않는다.
 
 ### 11.6 알려진 스펙-코드 괴리 (PRD ≠ 코드)
 

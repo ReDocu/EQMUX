@@ -380,8 +380,8 @@ pub fn worktree_dir(ws_path: &str, session: &str) -> PathBuf {
 }
 
 /// 세션 워크트리 보장 (FR-E-62) — `.eqmux/worktrees/<세션>` + 브랜치 `eqmux/<세션>`, HEAD에서 분기.
-/// 멱등: 이미 연결돼 있으면 그대로 반환. 삭제·정리는 하지 않는다 (FR-E-64 정책 — 커밋 안 된
-/// 작업은 사람이 정리한다).
+/// 멱등: 이미 연결돼 있으면 그대로 반환. 삭제·정리는 하지 않는다 (FR-E-64 — 세션을 제거해도 남고, 사람이
+/// 관제 레일의 [정리]로 치운다. 그 길은 gitx 허용 목록의 `worktree remove` — 강제 없이).
 pub fn worktree_ensure(ws_path: &str, session: &str) -> Result<String, String> {
     let path = worktree_dir(ws_path, session);
     let p = path.to_string_lossy().into_owned();
@@ -405,7 +405,7 @@ pub fn worktree_ensure(ws_path: &str, session: &str) -> Result<String, String> {
     Ok(p)
 }
 
-/// 워크트리 목록 항목 — 외부에서 만든 워크트리도 잡힌다 (순수 git 호환). 레일 표시 전용
+/// 워크트리 목록 항목 — 외부에서 만든 워크트리도 잡힌다 (순수 git 호환). 관제 레일이 그리고, 세션 워크트리에 [정리]를 단다
 #[derive(serde::Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeInfo {
@@ -897,7 +897,7 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// 세션 워크트리 (FR-E-62) — 생성·멱등·전용 브랜치·gitignore. 삭제는 하지 않는다 (FR-E-64)
+    /// 세션 워크트리 (FR-E-62) — 생성·멱등·전용 브랜치·gitignore. 정리는 여기서 하지 않는다 (FR-E-64 — gitx 시험)
     #[test]
     fn worktree_ensure_is_idempotent_with_own_branch() {
         let dir = std::env::temp_dir().join(format!("eqmux-wt-{}", now_ms()));

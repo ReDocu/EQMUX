@@ -442,6 +442,9 @@ const ALLOWED: &[Spec] = &[
     // -u <업스트림> — 로컬 브랜치 메뉴 [업스트림 설정] (P61)
     Spec { sub: "branch", flags: &["-m", "-d", "-D"], valued: &["-u"], paths: false, required: None },
     Spec { sub: "tag", flags: &["-a", "-d"], valued: &["-m"], paths: false, required: None },
+    // 관제 레일 [정리] (FR-E-64 개정) — remove 경로 하나와 prune만. 강제(-f · --force)는 없다 — git이 고친 · 새
+    // 파일이 있거나 잠긴 워크트리를 거절해 커밋 안 된 일을 지키는 것이 이 버튼의 안전장치다
+    Spec { sub: "worktree", flags: &[], valued: &[], paths: false, required: None },
 ];
 
 const STASH_ACTIONS: &[&str] = &["push", "apply", "pop", "drop"];
@@ -485,6 +488,12 @@ pub fn check_args(args: &[String]) -> Result<(), String> {
         let action = args.iter().skip(1).find(|a| !a.starts_with('-')).map(String::as_str);
         if !action.is_some_and(|a| STASH_ACTIONS.contains(&a)) {
             return Err(format!("허용하지 않는 stash 동작: {}", action.unwrap_or("(없음)")));
+        }
+    }
+    if sub == "worktree" {
+        let pos: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+        if !matches!(pos.as_slice(), ["remove", _] | ["prune"]) {
+            return Err(format!("허용하지 않는 worktree 동작: {}", pos.join(" ")));
         }
     }
     if let Some(r) = spec.required {
@@ -908,6 +917,39 @@ mod tests {
         (dir, path)
     }
 
+    /// 관제 레일 [정리] (FR-E-64 개정) — 깨끗한 세션 워크트리는 지워지고 빈 브랜치도 -d로 지워진다. 고친 파일이
+    /// 있으면 git이 거절해 폴더가 그대로고, 머지 안 된 커밋이 있는 브랜치는 -d가 거절해 남는다
+    #[test]
+    fn worktree_cleanup_keeps_uncommitted_and_unmerged_work() {
+        let (dir, path) = temp_repo("wt");
+        fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&["add", "."], &path).unwrap();
+        git(&["commit", "-m", "first"], &path).unwrap();
+        let kai = crate::workspace::worktree_ensure(&path, "kai@w").unwrap();
+        let mia = crate::workspace::worktree_ensure(&path, "mia@w").unwrap();
+        let go = |a: &[&str]| run(&path, &s(a)).unwrap();
+        // 깨끗하고 커밋도 없는 워크트리 — 폴더와 브랜치 모두 치운다
+        assert!(go(&["worktree", "remove", &kai]).ok);
+        assert!(!std::path::Path::new(&kai).exists());
+        assert!(go(&["branch", "-d", "eqmux/kai-w"]).ok);
+        // 커밋 하나 + 고친 파일 — 거절, 그대로
+        fs::write(std::path::Path::new(&mia).join("a.txt"), "b\n").unwrap();
+        git(&["commit", "-am", "work"], &mia).unwrap();
+        fs::write(std::path::Path::new(&mia).join("a.txt"), "c\n").unwrap();
+        let r = go(&["worktree", "remove", &mia]);
+        assert!(!r.ok && r.output.contains("modified or untracked"), "{}", r.output);
+        assert_eq!(fs::read_to_string(std::path::Path::new(&mia).join("a.txt")).unwrap(), "c\n");
+        // 되돌리면 폴더는 지워지고, 머지 안 된 브랜치는 남는다
+        git(&["checkout", "--", "a.txt"], &mia).unwrap();
+        assert!(go(&["worktree", "remove", &mia]).ok);
+        let r = go(&["branch", "-d", "eqmux/mia-w"]);
+        assert!(!r.ok && r.output.contains("not fully merged"), "{}", r.output);
+        assert!(git(&["rev-parse", "--verify", "eqmux/mia-w"], &path).is_ok(), "브랜치가 남는다");
+        assert!(go(&["worktree", "prune"]).ok);
+        assert_eq!(crate::workspace::worktree_list(&path).unwrap().len(), 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
     /// 임시 저장소 — 그래프 · 참조 · 상세 · blame · 상태 · 쓰기 · 덩어리 스테이징 왕복
     #[test]
     fn reads_and_writes_a_real_repo() {
@@ -1003,6 +1045,15 @@ mod tests {
             &["rm", "--", "a.txt"],
             &["rm", "--cached", "-r", "--", "a"],
             &["switch", "-c", "x"],
+            // 워크트리는 remove 경로 하나 · prune만, 강제 없이
+            &["worktree", "remove", "--force", "/r/.eqmux/worktrees/a"],
+            &["worktree", "remove", "-f", "/r/.eqmux/worktrees/a"],
+            &["worktree", "remove"],
+            &["worktree", "remove", "/a", "/b"],
+            &["worktree", "add", "/r/x"],
+            &["worktree", "move", "/a", "/b"],
+            &["worktree", "unlock", "/a"],
+            &["worktree"],
         ] {
             assert!(check_args(&s(bad)).is_err(), "거부해야 한다: {bad:?}");
         }
@@ -1022,6 +1073,8 @@ mod tests {
             &["rm", "--cached", "-q", "--", "a.txt"],
             &["switch", "--track", "origin/feat"],
             &["branch", "-u", "origin/feat", "feat"],
+            &["worktree", "remove", "/r/.eqmux/worktrees/kai@w"],
+            &["worktree", "prune"],
         ] {
             assert!(check_args(&s(good)).is_ok(), "받아야 한다: {good:?} — {:?}", check_args(&s(good)));
         }

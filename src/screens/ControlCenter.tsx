@@ -40,7 +40,7 @@ import { attentionOrder, inboxWaiting, pickNext, urgentSenders } from "../backen
 import { canStartFresh, resumeAgent, startFresh } from "../backend/agent";
 import { queryEvents } from "../backend/events";
 import type { FeedEvent } from "../backend/events";
-import { gitOverview, pathKeys, worktreeList } from "../backend/git";
+import { commandLine, failText, gitOverview, gitRun, pathKeys, worktreeList } from "../backend/git";
 import type { GitOverview, WorktreeInfo } from "../backend/git";
 import { agentClis, agentClisReady, INSTALL_CMD, refreshAgentClis } from "../backend/agentprobe";
 import { autoAssignDefault, refreshMissions } from "../backend/missions";
@@ -341,6 +341,51 @@ export function ControlCenter(props: { workspace: Workspace }) {
     return sessions().filter((s) => (cwdKeys()[s.cwd] ?? normPath(s.cwd)) === key);
   };
   const wtTail = (p: string) => p.replace(/\\/g, "/").split("/").slice(-2).join("/");
+
+  // 워크트리 정리 (FR-E-64 개정 — 사람이 레일에서 누른다). 세션 워크트리만, 그 안에서 도는 세션이 없을 때만.
+  // 커밋 안 된 일은 git이 지킨다 — remove(--force 없이)는 고친 · 새 파일이 있거나 잠긴 워크트리를 거절하고,
+  // 브랜치는 -d라 머지 안 된 커밋이 있으면 남는다
+  const [wtClean, setWtClean] = createSignal<WorktreeInfo | undefined>(undefined);
+  const [wtBusy, setWtBusy] = createSignal(false);
+  const [wtErr, setWtErr] = createSignal<string | undefined>(undefined);
+  /** 정리하며 함께 지울 브랜치 — 앱이 만든 eqmux/<세션>만. 사람이 붙인 다른 브랜치는 건드리지 않는다 */
+  const wtOwnBranch = (wt: WorktreeInfo) => (wt.isSession && wt.branch?.startsWith("eqmux/") ? wt.branch : undefined);
+  const wtRemoveArgs = (wt: WorktreeInfo) => ["worktree", "remove", wt.path];
+  const doWtClean = async (wt: WorktreeInfo) => {
+    const ws = props.workspace;
+    if (wtMembers(wt).length) return void setWtErr(t("이 워크트리에서 도는 세션이 있습니다 — 세션을 먼저 제거하면 정리할 수 있습니다"));
+    setWtBusy(true);
+    setWtErr(undefined);
+    try {
+      let r = await gitRun(ws.id, ws.path, wtRemoveArgs(wt));
+      // 폴더를 손으로 지운 잔재 — 옛 git은 remove가 거절한다. 등록만 치운다
+      if (!r.ok && /does not exist/.test(r.output)) r = await gitRun(ws.id, ws.path, ["worktree", "prune"]);
+      if (!r.ok) {
+        setWtErr(
+          /modified or untracked/.test(r.output)
+            ? t("커밋하지 않은 변경이나 새 파일이 있어 지우지 않았습니다 — 그 워크트리에서 커밋하거나 치운 뒤 다시 누릅니다")
+            : /locked/.test(r.output)
+              ? t("잠긴 워크트리라 지우지 않았습니다 — 잠근 까닭을 확인하고 git worktree unlock 뒤 다시 누릅니다")
+              : failText(r.output),
+        );
+        return;
+      }
+      const branch = wtOwnBranch(wt);
+      const b = branch ? await gitRun(ws.id, ws.path, ["branch", "-d", branch]) : undefined;
+      setWtClean(undefined);
+      void worktreeList(ws.path).then((w) => setWorktrees(w ?? []));
+      if (branch && b && !b.ok && !/not found/.test(b.output))
+        notify(
+          /not fully merged/.test(b.output)
+            ? tf("워크트리를 지웠습니다. 브랜치 {b}은(는) 머지되지 않은 커밋이 있어 남겼습니다 — git 화면에서 머지하거나 지웁니다", { b: branch })
+            : tf("워크트리를 지웠습니다. 브랜치 {b}은(는) 남겼습니다 — {cause}", { b: branch, cause: failText(b.output) }),
+          "ok",
+        );
+      else notify(branch ? tf("워크트리와 브랜치 {b}을(를) 정리했습니다", { b: branch }) : t("워크트리를 정리했습니다"), "ok");
+    } finally {
+      setWtBusy(false);
+    }
+  };
 
   // 저장 기록 초기화 (FR-C-52 — 사용자 조작) — 상태바의 WAL·lines를 직접 0으로 되돌린다.
   // 되돌릴 수 없으므로 세션 제거와 같은 확인 한 단계를 둔다 (즉시 실행하지 않는다)
@@ -1456,7 +1501,7 @@ export function ControlCenter(props: { workspace: Workspace }) {
               </span>
             </button>
           </Show>
-          {/* 워크트리 목록 — 표시 전용. 행 = 브랜치 + 귀속 세션(cwd 일치). 본체 하나뿐이면 숨긴다 */}
+          {/* 워크트리 목록 — 행 = 브랜치 + 귀속 세션(cwd 일치) + 세션 워크트리의 [정리](FR-E-64 개정). 본체 하나뿐이면 숨긴다 */}
           <Show when={worktrees().length > 1}>
             <div class="rail-sep" />
             <div class="rail-wt-head">
@@ -1474,6 +1519,23 @@ export function ControlCenter(props: { workspace: Workspace }) {
                       <span class="rail-wt-tag mono" classList={{ main: wt.isMain }}>
                         {t(wt.isMain ? "메인" : wt.isSession ? "세션" : "외부")}
                       </span>
+                      <Show when={wt.isSession && !wt.isMain}>
+                        <button
+                          class="rail-wt-clean mono"
+                          disabled={wtMembers(wt).length > 0}
+                          title={
+                            wtMembers(wt).length > 0
+                              ? t("이 워크트리에서 도는 세션이 있습니다 — 세션을 먼저 제거하면 정리할 수 있습니다")
+                              : t("워크트리 정리 — 폴더를 지우고, 머지된 브랜치도 지웁니다")
+                          }
+                          onClick={() => {
+                            setWtErr(undefined);
+                            setWtClean(wt);
+                          }}
+                        >
+                          {t("정리")}
+                        </button>
+                      </Show>
                     </div>
                     <div class="rail-wt-path mono muted" title={wt.path}>
                       {wtTail(wt.path)}
@@ -1727,7 +1789,7 @@ export function ControlCenter(props: { workspace: Workspace }) {
               </label>
               <Show when={addWorktree()}>
                 <div class="muted create-note">
-                  {t("의존성(node_modules 등)은 워크트리마다 별도입니다. 제거 시 워크트리는 남습니다 — 머지·정리는 사람이 합니다")}
+                  {t("의존성(node_modules 등)은 워크트리마다 별도입니다. 제거 시 워크트리는 남습니다 — 머지한 뒤 레일의 [정리]로 치웁니다")}
                 </div>
               </Show>
               <Show when={addErr()}>
@@ -1919,6 +1981,34 @@ export function ControlCenter(props: { workspace: Workspace }) {
               setStopTarget(undefined);
             }}
             onCancel={() => setStopTarget(undefined)}
+          />
+        )}
+      </Show>
+      {/* 워크트리 정리 확인 (FR-E-64 개정) — 무엇을 지우고 무엇을 남기는지, 돌릴 git 명령까지 적는다. 실패 사유는 창 안에 */}
+      <Show when={wtClean()}>
+        {(wt) => (
+          <ConfirmDialog
+            title={tf("워크트리 {name}을(를) 정리할까요?", { name: wt().branch ?? wtTail(wt().path) })}
+            body={
+              <>
+                {t("워크트리 폴더를 지웁니다. 커밋하지 않은 변경이나 새 파일이 있으면 git이 거절해 아무것도 지우지 않습니다. 무시 파일(node_modules · 빌드 출력)은 함께 지워집니다.")}
+                <Show when={wtOwnBranch(wt())}>
+                  {" "}
+                  {t("브랜치는 머지된 경우에만 지우고, 머지되지 않은 커밋이 있으면 남깁니다.")}
+                </Show>
+                <Show when={wtErr()}>
+                  <div class="mono" style={{ color: "var(--eq-red)", "font-size": "11px", "margin-top": "8px" }}>
+                    {wtErr()}
+                  </div>
+                </Show>
+              </>
+            }
+            info={[commandLine(wtRemoveArgs(wt())), ...(wtOwnBranch(wt()) ? [commandLine(["branch", "-d", wtOwnBranch(wt())!])] : [])]}
+            danger
+            busy={wtBusy()}
+            confirmLabel={wtBusy() ? t("정리하는 중…") : t("정리")}
+            onConfirm={() => void doWtClean(wt())}
+            onCancel={() => wtBusy() || setWtClean(undefined)}
           />
         )}
       </Show>

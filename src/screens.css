@@ -478,7 +478,7 @@
 .rail-git-stat {
   font-size: 10px;
 }
-/* 워크트리 목록 — 표시 전용. 행 = 브랜치 + 귀속 세션 */
+/* 워크트리 목록 — 행 = 브랜치 + 귀속 세션 + 세션 워크트리의 [정리] */
 .rail-wt-head {
   display: flex;
   align-items: center;
@@ -529,6 +529,32 @@
 }
 .rail-wt-tag.main {
   color: var(--eq-blue);
+}
+/* 세션 워크트리 [정리] (FR-E-64 개정) — 레일의 ⓘ처럼 호버 · 포커스 때만 보인다. 그 안에서 도는 세션이 있으면 잠긴다 */
+.rail-wt-clean {
+  flex-shrink: 0;
+  padding: 0 5px;
+  font-size: 9px;
+  color: var(--eq-dim);
+  border: 1px solid var(--eq-line);
+  border-radius: var(--eq-r-sm);
+  background: none;
+  opacity: 0;
+}
+.rail-wt:hover .rail-wt-clean,
+.rail-wt:focus-within .rail-wt-clean {
+  opacity: 1;
+}
+.rail-wt-clean:not(:disabled):hover {
+  color: var(--eq-red);
+  border-color: var(--eq-red);
+}
+.rail-wt-clean:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+.rail-wt:not(:hover):not(:focus-within) .rail-wt-clean:disabled {
+  opacity: 0;
 }
 .rail-wt-path {
   font-size: 9px;

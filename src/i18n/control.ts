@@ -82,6 +82,26 @@ export const dict: Record<string, string> = {
   "워크트리": "Worktrees",
   "메인": "MAIN",
   "외부": "EXTERNAL",
+  // 워크트리 정리 (FR-E-64 개정)
+  정리: "Clean up",
+  "정리하는 중…": "Cleaning up…",
+  "워크트리 정리 — 폴더를 지우고, 머지된 브랜치도 지웁니다": "Clean up worktree — removes the folder, and the branch if merged",
+  "이 워크트리에서 도는 세션이 있습니다 — 세션을 먼저 제거하면 정리할 수 있습니다":
+    "A session runs in this worktree — remove that session first, then you can clean it up",
+  "워크트리 {name}을(를) 정리할까요?": "Clean up worktree {name}?",
+  "워크트리 폴더를 지웁니다. 커밋하지 않은 변경이나 새 파일이 있으면 git이 거절해 아무것도 지우지 않습니다. 무시 파일(node_modules · 빌드 출력)은 함께 지워집니다.":
+    "Removes the worktree folder. If it has uncommitted changes or new files, git refuses and nothing is removed. Ignored files (node_modules, build output) go with it.",
+  "브랜치는 머지된 경우에만 지우고, 머지되지 않은 커밋이 있으면 남깁니다.":
+    "The branch is deleted only if merged — with unmerged commits it stays.",
+  "커밋하지 않은 변경이나 새 파일이 있어 지우지 않았습니다 — 그 워크트리에서 커밋하거나 치운 뒤 다시 누릅니다":
+    "Not removed — it has uncommitted changes or new files. Commit or clear them in that worktree, then try again",
+  "잠긴 워크트리라 지우지 않았습니다 — 잠근 까닭을 확인하고 git worktree unlock 뒤 다시 누릅니다":
+    "Not removed — the worktree is locked. Check why it was locked, run git worktree unlock, then try again",
+  "워크트리를 지웠습니다. 브랜치 {b}은(는) 머지되지 않은 커밋이 있어 남겼습니다 — git 화면에서 머지하거나 지웁니다":
+    "Worktree removed. Branch {b} has unmerged commits, so it was kept — merge or delete it in the git screen",
+  "워크트리를 지웠습니다. 브랜치 {b}은(는) 남겼습니다 — {cause}": "Worktree removed. Branch {b} was kept — {cause}",
+  "워크트리와 브랜치 {b}을(를) 정리했습니다": "Cleaned up the worktree and branch {b}",
+  "워크트리를 정리했습니다": "Cleaned up the worktree",
   "앱 내 파일 탐색기에서 열기": "Open in the in-app file explorer",
   "레일 접기": "Collapse rail",
   "레일 펼치기": "Expand rail",
@@ -108,8 +128,8 @@ export const dict: Record<string, string> = {
   "남은 페르소나가 없습니다": "No personas left",
   "워크트리 격리 — .eqmux/worktrees/<세션> · 전용 브랜치 eqmux/<세션>":
     "Worktree isolation — .eqmux/worktrees/<session> · dedicated branch eqmux/<session>",
-  "의존성(node_modules 등)은 워크트리마다 별도입니다. 제거 시 워크트리는 남습니다 — 머지·정리는 사람이 합니다":
-    "Dependencies (node_modules etc.) are separate per worktree. The worktree remains on removal — merging and cleanup are up to you",
+  "의존성(node_modules 등)은 워크트리마다 별도입니다. 제거 시 워크트리는 남습니다 — 머지한 뒤 레일의 [정리]로 치웁니다":
+    "Dependencies (node_modules etc.) are separate per worktree. The worktree remains on removal — merge, then clear it with [Clean up] in the rail",
   "역할 세션 제거": "Remove role session",
   "세션 제거": "Remove session",
 
