@@ -56,7 +56,7 @@ windows-sys = { version = "0.59", features = [
 libc = "0.2"
 # 브라우저 패널 조종 (browser.rs eval_text) — WKWebView evaluateJavaScript. wry가 쓰는 것과 같은 버전
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSError"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSError", "NSArray", "NSEnumerator", "NSUserNotification"] }
 objc2-web-kit = { version = "0.3", features = ["WKWebView", "block2"] }
 block2 = "0.6"
 # 알림 클릭 → 페인 (FR-G-33) — 알림 플러그인(notify-rust)이 macOS에서 이미 쓰는 그 크레이트. 플러그인은 클릭을 내주지 않는다

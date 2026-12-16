@@ -816,44 +816,93 @@ fn show_os(app: &AppHandle, session: &str, title: &str, body: &str) {
     }
 }
 
-/// 클릭을 기다리는 macOS 알림 상한 — 알림 하나가 스레드 하나를 쥐고 알림 센터에서 치워질 때까지 기다린다.
-/// 넘으면 클릭 없는 알림(플러그인)으로 낸다. 합침(FR-G-32)이 있어 보통은 세션 수 안쪽이다
+/// 클릭을 기다리는 macOS 알림 상한 — 알림 하나가 스레드 하나와, 메인 스레드에서 0.5초마다 알림 센터를 보는
+/// 타이머 하나를 쥔다(mac-notification-sys는 '치워졌나'를 그렇게 안다). 대기는 세션당 하나라(show_mac)
+/// 이 상한은 대기 중인 알림이 없던 세션에만 걸린다. 넘으면 클릭 없는 알림(플러그인)으로 낸다
 #[cfg(target_os = "macos")]
 const MAC_CLICK_WAITERS: usize = 16;
 
+/// 세션마다 클릭을 기다리는 macOS 알림 (세대, 제목, 본문) — 같은 세션의 다음 알림이 이것을 알림 센터에서 치운다
+#[cfg(target_os = "macos")]
+static MAC_SHOWN: Mutex<Option<HashMap<String, (u64, String, String)>>> = Mutex::new(None);
+
 /// macOS 알림 — 누르면 그 페인으로 (FR-G-33). NSUserNotification 대리자가 클릭을 알려 준다.
 /// 기다리는 스레드는 사람이 누르거나 알림 센터에서 치울 때 풀린다 (배너가 사라져도 센터에 남아 있으면 계속 기다린다).
-/// 앱 식별자는 플러그인과 같은 규칙 — 개발 빌드는 등록된 번들이 없어 터미널의 것을 빌린다. 둘이 같은 Once를 쓴다
+/// 그래서 같은 세션의 새 알림은 앞 알림을 센터에서 치우고 대신 기다린다 — 대기는 세션당 하나이고, 센터에는
+/// 세션마다 최신 알림만 남는다. 치우기는 새 알림을 보내기 전에 같은 스레드에서 한다 — 제목·본문이 같은 새 알림까지
+/// 치우지 않게. 앱 식별자는 플러그인과 같은 규칙 — 개발 빌드는 등록된 번들이 없어 터미널의 것을 빌린다. 둘이 같은 Once를 쓴다
 #[cfg(target_os = "macos")]
 fn show_mac(app: &AppHandle, session: &str, title: &str, body: &str) -> bool {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     static WAITING: AtomicUsize = AtomicUsize::new(0);
-    if WAITING.fetch_add(1, Ordering::SeqCst) >= MAC_CLICK_WAITERS {
+    static GEN: AtomicU64 = AtomicU64::new(0);
+    let gen = GEN.fetch_add(1, Ordering::Relaxed);
+    // 이 세션이 기다리던 앞 알림 — 있으면 치우므로 대기 수가 늘지 않는다 (상한을 보지 않는다)
+    let prev = MAC_SHOWN.lock().ok().and_then(|mut m| {
+        m.get_or_insert_with(HashMap::new).insert(session.to_string(), (gen, title.to_string(), body.to_string()))
+    });
+    if WAITING.fetch_add(1, Ordering::SeqCst) >= MAC_CLICK_WAITERS && prev.is_none() {
         WAITING.fetch_sub(1, Ordering::SeqCst);
+        forget_mac_shown(session, gen);
         return false;
     }
     let bundle = if tauri::is_dev() { "com.apple.Terminal".to_string() } else { app.config().identifier.clone() };
     let _ = mac_notification_sys::set_application(&bundle); // 이미 정했으면 AlreadySet — 그대로 간다
-    let (app2, session, title, body) = (app.clone(), session.to_string(), title.to_string(), body.to_string());
+    let (app2, sess, title, body) = (app.clone(), session.to_string(), title.to_string(), body.to_string());
     let spawned = std::thread::Builder::new().name("notify-click".into()).spawn(move || {
+        if let Some((_, t, b)) = prev {
+            remove_mac_delivered(&t, &b); // 앞 알림을 기다리던 스레드는 '사라짐'으로 풀린다 (조회 주기 0.5초)
+        }
         let r = mac_notification_sys::Notification::new()
             .title(&title)
             .message(&body)
             .wait_for_click(true)
             .send();
         WAITING.fetch_sub(1, Ordering::SeqCst);
+        forget_mac_shown(&sess, gen);
         match r {
             Ok(mac_notification_sys::NotificationResponse::Click)
-            | Ok(mac_notification_sys::NotificationResponse::ActionButton(_)) => activate_pane(&app2, &session),
+            | Ok(mac_notification_sys::NotificationResponse::ActionButton(_)) => activate_pane(&app2, &sess),
             Ok(_) => {}
             Err(e) => crate::diag::write(&format!("NOTIFY-MAC failed: {e}")),
         }
     });
     if spawned.is_err() {
         WAITING.fetch_sub(1, Ordering::SeqCst);
+        forget_mac_shown(session, gen);
         return false;
     }
     true
+}
+
+/// 기다림이 끝난 알림을 세션 표에서 뺀다 — 그 사이 같은 세션의 새 알림이 자리를 차지했으면 그대로 둔다
+#[cfg(target_os = "macos")]
+fn forget_mac_shown(session: &str, gen: u64) {
+    if let Ok(mut m) = MAC_SHOWN.lock() {
+        if let Some(map) = m.as_mut() {
+            if map.get(session).is_some_and(|(g, _, _)| *g == gen) {
+                map.remove(session);
+            }
+        }
+    }
+}
+
+/// 알림 센터에 남은 이 앱의 알림 중 제목·본문이 같은 것을 치운다. 그 알림을 기다리던 스레드는
+/// mac-notification-sys의 조회 타이머가 '사라짐'으로 보고 푼다 — 클릭이 아니므로 페인으로 가지 않는다
+/// (2026-12-16 실측: 치운 뒤 0.5초 안에 Ok(None)으로 풀린다). 크레이트가 알림 id를 내주지 않아 글로 찾는다 —
+/// 제목에 세션 이름이 들어가므로 다른 세션의 알림과 겹치는 일은 이름까지 같을 때뿐이다
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // NSUserNotification — mac-notification-sys가 쓰는 바로 그 API다. UserNotifications로 옮길 때 함께 바꾼다
+fn remove_mac_delivered(title: &str, body: &str) {
+    use objc2_foundation::NSUserNotificationCenter;
+    let center = NSUserNotificationCenter::defaultUserNotificationCenter();
+    for n in center.deliveredNotifications().iter() {
+        let same = n.title().is_some_and(|t| t.to_string() == title)
+            && n.informativeText().is_some_and(|b| b.to_string() == body);
+        if same {
+            center.removeDeliveredNotification(&n);
+        }
+    }
 }
 
 /// 알림을 눌렀다 — 창을 앞으로 올리고 어느 페인인지 프런트에 알린다
