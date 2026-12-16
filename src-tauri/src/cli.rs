@@ -714,8 +714,10 @@ fn prompt_context(role_path: &str, agent: &str) -> Option<String> {
 ///
 /// 판정은 셋이다 (사용자 결정 2026-12-16 — 밖을 다 거부하니 python·unzip·pandoc처럼 밖을 읽기만 하는 명령과
 /// 사람이 시킨 밖 쓰기까지 막혔다):
-/// - 통과: 안 · 열어 둔 곳의 쓰기, 읽기 명령, 밖 → 안 복사
-/// - 묻기(ask): 밖 쓰기와, 밖 경로를 받지만 읽는지 쓰는지 모르는 명령 — 사람이 승인 창에서 고른다
+/// - 통과: 안 · 열어 둔 곳의 쓰기, 읽기 명령, 밖 → 안 복사, 이 저장소의 워크트리 정리 — 밖에 둔 워크트리도
+///   `git worktree remove`(--force 없이) · `prune` · `git branch -d`로 치운다(worktree_cleanup)
+/// - 묻기(ask): 밖 쓰기와, 밖 경로를 받지만 읽는지 쓰는지 모르는 명령, 밖 워크트리의 강제 지우기 — 사람이
+///   승인 창에서 고른다
 /// - 거부(deny): 밖이 걸린 명령의 지우기 · 옮기기(되돌릴 수 없다), 그리고 보호 목록 — 경계 · 권한을 끄거나
 ///   우회할 수 있는 곳(Claude 설정 · 저장소 안 `.claude/settings*.json` · EQMUX 앱 데이터 · 셸 시작 파일 ·
 ///   ~/.ssh · LaunchAgents · git 전역 설정)과 그것을 경로 없이 고치는 명령(`git config --global` · `claude mcp add`)
@@ -1385,6 +1387,52 @@ fn git_stages(seg: &[String]) -> bool {
     seg.get(v).is_some_and(|w| cmd_name(w) == "git") && git_sub(&seg[v + 1..]).is_some_and(|(s, _)| matches!(s, "add" | "commit"))
 }
 
+/// 이 단계가 `git worktree remove`면 Some(강제인가 — `-f` · `--force` · `-ff`)
+fn worktree_remove(seg: &[String]) -> Option<bool> {
+    let v = verb_at(seg);
+    if cmd_name(seg.get(v)?) != "git" {
+        return None;
+    }
+    let (sub, rest) = git_sub(&seg[v + 1..])?;
+    (sub == "worktree" && rest.first().map(String::as_str) == Some("remove"))
+        .then(|| rest[1..].iter().any(|a| a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))))
+}
+
+/// 워크트리 정리 (사용자 결정 2026-12-16) — 이 단계가 정리면 저장소를 고르는 전역 옵션 값(`-C` · `--git-dir` ·
+/// `--work-tree`)을 돌려준다. 그 값이 밖이 아니면 워크트리가 저장소 밖에 있어도 통과다:
+/// - `git worktree remove 경로`(--force 없이) — git이 고친 · 새 파일이 있거나, 잠겼거나, 이 저장소의 워크트리가
+///   아니거나, 메인 워크트리면 거절한다. 무시 파일(node_modules · 빌드 출력)만 함께 지워진다
+/// - `git worktree prune · list`, `git branch -d · -D · --delete` — 저장소 안 기록만 고친다
+///
+/// 강제 지우기는 아니다 — 커밋 안 된 일이 지워져 사람에게 묻는다. `-c`는 설정으로 명령을 돌릴 수 있어 아니다
+fn worktree_cleanup(seg: &[String]) -> Option<Vec<&str>> {
+    let v = verb_at(seg);
+    if cmd_name(seg.get(v)?) != "git" {
+        return None;
+    }
+    let args = &seg[v + 1..];
+    let (sub, rest) = git_sub(args)?;
+    let ok = match (sub, rest.first().map(String::as_str)) {
+        ("worktree", Some("remove")) => worktree_remove(seg) == Some(false),
+        ("worktree", Some("prune" | "list")) => true,
+        ("branch", _) => rest.iter().any(|a| matches!(a.as_str(), "-d" | "-D" | "--delete")),
+        _ => false,
+    };
+    if !ok {
+        return None;
+    }
+    let mut sel = Vec::new();
+    let mut it = args[..args.len() - rest.len() - 1].iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        match a {
+            "-c" => return None,
+            "-C" | "--git-dir" | "--work-tree" => sel.extend(it.next()),
+            a => sel.extend(a.strip_prefix("--git-dir=").or_else(|| a.strip_prefix("--work-tree="))),
+        }
+    }
+    Some(sel)
+}
+
 /// 정규화된 절대 경로의 맨 윗 폴더 (`d:/a/b` → `d:/a`, `/a/b` → `/a`). 루트 자체면 None
 fn top_dir(p: &str) -> Option<String> {
     let mut segs = p.split('/');
@@ -1398,6 +1446,8 @@ enum Verdict {
     Ask(String),
     /// 밖이 걸린 명령의 지우기 · 옮기기. 사유는 에이전트가 읽는다
     Delete(String),
+    /// 밖 워크트리의 강제 지우기(`git worktree remove --force`) — 커밋 안 된 일까지 지워진다고 사람에게 묻는다
+    ForceRemove(String),
     /// 보호 목록 — 경계 · 권한을 끄거나 우회할 수 있는 곳
     Guarded(String),
 }
@@ -1486,13 +1536,20 @@ fn repo_guard(
             let moves = scan.segs.iter().any(|s| seg_changes_dir(s)) || cmd.contains('`') || cmd.contains("$(");
             let copy_in = |s: &[String]| !moves && copy_dest(s, ps).is_some_and(|d| !outside(d, false));
             let to_out = scan.redirects.iter().find(|r| outside(r, false) || (cwd_out && !path_start(r) && *r != "$null"));
-            if to_out.is_none() && scan.segs.iter().all(|s| seg_read_only(s, ps) || copy_in(s)) {
+            // 이 저장소의 워크트리 정리(worktree_cleanup)도 통과다 — 작업 폴더가 안이고 명령이 폴더를 옮기지 않을 때만.
+            // 아니면 다른 저장소의 브랜치 · 워크트리를 치운다
+            let cleanup = |s: &[String]| {
+                !moves && !cwd_out && worktree_cleanup(s).is_some_and(|sel| sel.iter().all(|d| !outside(d, false)))
+            };
+            if to_out.is_none() && scan.segs.iter().all(|s| seg_read_only(s, ps) || copy_in(s) || cleanup(s)) {
                 return None;
             }
             // 지우기 · 옮기기가 든 명령은 거부, 나머지 밖 쓰기는 사람에게 묻는다. 지우는 단계가 밖을 가리키는지는
             // 가르지 않는다 — `ls 밖 | xargs rm`처럼 경로가 파이프로 건너간다
             if scan.segs.iter().any(|s| seg_deletes(s, ps, 0)) {
                 Verdict::Delete(hit)
+            } else if scan.segs.iter().any(|s| worktree_remove(s) == Some(true)) {
+                Verdict::ForceRemove(hit)
             } else {
                 Verdict::Ask(to_out.cloned().unwrap_or(hit))
             }
@@ -1540,7 +1597,8 @@ fn decision(v: Verdict, root: &str, en: bool) -> String {
             format!(
                 "막음: {raw} 는 배정된 저장소({root}) 밖이다. 밖이 걸린 명령에서 지우기 · 옮기기(rm · mv · find -delete · \
                  Remove-Item 등)는 하지 않는다 — 밖을 지워야 하면 사람에게 부탁한다. 저장소 안만 지우는 것이면 밖 경로가 든 \
-                 명령과 나눠서 따로 실행한다. 밖을 고치는 다른 일은 사람의 승인을 받아 실행된다."
+                 명령과 나눠서 따로 실행한다. 워크트리를 치우는 것이면 rm 대신 `git worktree remove 경로`를 쓴다 — 깨끗한 \
+                 워크트리는 그냥 지워진다. 밖을 고치는 다른 일은 사람의 승인을 받아 실행된다."
             ),
         ),
         (Verdict::Delete(raw), true) => (
@@ -1548,8 +1606,24 @@ fn decision(v: Verdict, root: &str, en: bool) -> String {
             format!(
                 "Blocked: {raw} is outside the assigned repository ({root}). Deleting or moving (rm, mv, find -delete, \
                  Remove-Item …) is never done in a command that touches outside paths — ask the human to do it. If you only \
-                 delete inside this repository, run that as a separate command without outside paths. Other changes \
-                 outside go to the human for approval."
+                 delete inside this repository, run that as a separate command without outside paths. To clean up a \
+                 worktree, use `git worktree remove <path>` instead of rm — a clean worktree is removed without asking. \
+                 Other changes outside go to the human for approval."
+            ),
+        ),
+        (Verdict::ForceRemove(raw), false) => (
+            "ask",
+            format!(
+                "EQMUX 저장소 경계: 워크트리 {raw} 를 강제로(--force) 지운다 — 커밋하지 않은 변경과 새 파일까지 함께 \
+                 지워져 되돌릴 수 없다. 배정된 저장소({root}) 밖이라 묻는다 — 허용하면 이번 한 번 실행된다."
+            ),
+        ),
+        (Verdict::ForceRemove(raw), true) => (
+            "ask",
+            format!(
+                "EQMUX repository boundary: force-removing worktree {raw} (--force) — uncommitted changes and new files \
+                 go with it and cannot be recovered. It is outside the assigned repository ({root}) — allowing runs it \
+                 this once."
             ),
         ),
         (Verdict::Guarded(raw), false) => (
@@ -2263,6 +2337,53 @@ mod tests {
         // 묻기의 사유는 사람이 읽는다 (표시 언어)
         let out = call("Write", serde_json::json!({ "file_path": "/w/other/x" }), true).unwrap();
         assert!(out.contains(r#""permissionDecision":"ask""#) && out.contains("this once"), "{out}");
+    }
+
+    /// 워크트리 정리 (사용자 결정 2026-12-16) — 이 저장소의 워크트리는 밖에 있어도 git으로 치운다. 강제 지우기는
+    /// 묻고, rm은 거부하며 git worktree remove를 안내한다. 다른 저장소 것은 묻는다
+    #[test]
+    fn repo_guard_worktree_cleanup() {
+        let (allow, sys) = guard_dirs();
+        let yes = |_: &str| true;
+        let same = |p: &str| p.to_string();
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
+        let run = |cwd: &str, cmd: &str| {
+            let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": cwd });
+            repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, false)
+        };
+        let wt = "/w/app/.eqmux/worktrees/kai@w";
+        for (cwd, cmd, want) in [
+            // 저장소 안 워크트리(세션 워크트리 · Claude Code 워크트리)는 원래 안이다 — 강제 · rm도 된다
+            ("/w/app", "git worktree remove --force .eqmux/worktrees/kai@w && git branch -D eqmux/kai@w", "allow"),
+            ("/w/app", "rm -rf .claude/worktrees/agent-1 && git worktree prune", "allow"),
+            (wt, "cd ../../.. && git worktree remove .eqmux/worktrees/kai@w", "allow"),
+            // 밖에 둔 이 저장소의 워크트리
+            ("/w/app", "git worktree remove ../app-hotfix", "allow"),
+            ("/w/app", "git worktree remove /w/app-hotfix && git branch -d hotfix", "allow"),
+            ("/w/app", "git worktree list && git worktree remove ~/.codex/worktrees/ab/app && git worktree prune", "allow"),
+            (wt, "git -C ../../.. worktree remove /w/app-hotfix", "allow"),
+            ("/w/app", "git worktree remove --force ../app-hotfix", "ask"),
+            ("/w/app", "git worktree remove -ff ../app-hotfix", "ask"),
+            ("/w/app", "rm -rf ../app-hotfix && git worktree prune", "deny"),
+            ("/w/app", "git worktree remove ../app-hotfix && rm -rf ../other", "deny"),
+            // 다른 저장소 — 저장소를 고르는 옵션 · 작업 폴더 · cd가 밖이면 묻는다
+            ("/w/app", "git -C ../other worktree remove ../other-wt", "ask"),
+            ("/w/app", "git --git-dir=/w/other/.git worktree remove /w/other-wt", "ask"),
+            ("/w/app", "cd ../other && git branch -D main", "ask"),
+            ("/w/other", "git branch -D main", "ask"),
+            ("/w/app", "git -c core.fsmonitor=x worktree remove ../app-hotfix", "ask"),
+            // 정리가 아닌 워크트리 명령
+            ("/w/app", "git worktree move .eqmux/worktrees/kai@w ../app-kai", "ask"),
+            ("/w/app", "git worktree add ../app-hotfix", "ask"),
+            ("/w/app", "git worktree unlock ../app-hotfix", "ask"),
+        ] {
+            assert_eq!(guard_kind(&run(cwd, cmd)), want, "{cwd} $ {cmd}");
+        }
+        // 강제 지우기의 사유는 사람이 읽는다 — 되돌릴 수 없다고 알린다. rm 거부는 에이전트에게 git 길을 안내한다
+        let out = run("/w/app", "git worktree remove --force ../app-hotfix").unwrap();
+        assert!(out.contains("되돌릴 수 없다") && out.contains("../app-hotfix"), "{out}");
+        let out = run("/w/app", "rm -rf ../app-hotfix").unwrap();
+        assert!(out.contains("git worktree remove"), "{out}");
     }
 
     /// B341 — 도구가 사는 곳(시스템 폴더·홈의 점 폴더)은 돌릴 때만 봐준다. 쓰는 자리(인자·리다이렉트)에서는
