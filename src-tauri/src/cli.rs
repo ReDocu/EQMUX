@@ -699,9 +699,10 @@ fn prompt_context(role_path: &str, agent: &str) -> Option<String> {
     )
 }
 
-/// 저장소 경계 (사용자 결정 2026-11-03, 읽기 허용 2026-11-21) — `eqmux _guard`는 쓰기 도구의 PreToolUse 훅이다.
-/// 배정된 저장소(EQMUX_REPO) 밖은 읽기와 안으로 복사만 된다(복사 허용 2026-12-10 — copy_dest) — Read·Grep·Glob은 어디든 통과하고, 밖을 고치는
-/// Edit·Write는 거부한다. 앱을 거치지 않으므로 앱이 바쁘거나(BUSY) 꺼져 있어도 판정이 같다.
+/// 저장소 경계 (사용자 결정 2026-11-03, 읽기 허용 2026-11-21, 밖 쓰기는 묻기 2026-12-16) — `eqmux _guard`는 쓰기 도구의
+/// PreToolUse 훅이다. 배정된 저장소(EQMUX_REPO) 밖은 읽기와 안으로 복사가 그냥 된다(복사 허용 2026-12-10 — copy_dest) —
+/// Read·Grep·Glob은 어디든 통과하고, 밖을 고치는 Edit·Write는 사람에게 묻는다(아래 판정 셋).
+/// 앱을 거치지 않으므로 앱이 바쁘거나(BUSY) 꺼져 있어도 판정이 같다.
 /// 엔진 자기 작업 폴더(큰 출력 파일·계획·스크래치)와 임시 폴더는 쓰기도 열어 둔다 — 막으면 Claude Code가
 /// 제 일을 못 한다. macOS Claude Code의 작업 폴더는 $TMPDIR이 아니라 /tmp/claude-<uid> 아래다 (B333).
 /// Bash·PowerShell은 명령 문자열을 훑는다 (scan_cmd). 밖 경로가 나오면(또는 작업 폴더가 밖이면) 모든
@@ -710,9 +711,17 @@ fn prompt_context(role_path: &str, agent: &str) -> Option<String> {
 /// `source ~/.nvm/nvm.sh` 같은 호출까지 막지 않게. 인자·리다이렉트 자리에서는 사용자가 고칠 수 없는 곳일
 /// 때만 봐준다 — ~/.zshrc·~/Library/LaunchAgents·/Applications·Homebrew 폴더는 밖이다 (B341).
 /// 경로는 실제 경로로 풀어 비교한다 — 링크·대소문자·한글 정규화가 달라도 같은 자리는 같다 (B336).
-// ponytail: 명령 검사는 낱말 휴리스틱이다 — 조각을 이어 붙인 경로("D:\" + "x")·스크립트 파일 속 쓰기
-// (`node x.js`)·경로 낱말 없이 밖을 고치는 명령(`git config --global`·`defaults write 도메인`)은 못 본다.
-// 더 막아야 하면 OS 샌드박스로
+///
+/// 판정은 셋이다 (사용자 결정 2026-12-16 — 밖을 다 거부하니 python·unzip·pandoc처럼 밖을 읽기만 하는 명령과
+/// 사람이 시킨 밖 쓰기까지 막혔다):
+/// - 통과: 안 · 열어 둔 곳의 쓰기, 읽기 명령, 밖 → 안 복사
+/// - 묻기(ask): 밖 쓰기와, 밖 경로를 받지만 읽는지 쓰는지 모르는 명령 — 사람이 승인 창에서 고른다
+/// - 거부(deny): 밖이 걸린 명령의 지우기 · 옮기기(되돌릴 수 없다), 그리고 보호 목록 — 경계 · 권한을 끄거나
+///   우회할 수 있는 곳(Claude 설정 · 저장소 안 `.claude/settings*.json` · EQMUX 앱 데이터 · 셸 시작 파일 ·
+///   ~/.ssh · LaunchAgents · git 전역 설정)과 그것을 경로 없이 고치는 명령(`git config --global` · `claude mcp add`)
+// ponytail: 명령 검사는 낱말 휴리스틱이다 — 난간이지 보안 경계가 아니다. 조각을 이어 붙인 경로("D:\" + "x")·
+// 스크립트 파일 속 쓰기(`node x.js`)·경로 낱말 없이 밖을 고치는 명령(`npm config set`·`defaults write 도메인`)은
+// 못 본다. 더 막아야 하면 OS 샌드박스로
 fn guard_main() -> i32 {
     let Some(root) = std::env::var("EQMUX_REPO").ok().filter(|r| !r.is_empty()) else { return 0 };
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
@@ -750,10 +759,70 @@ fn guard_main() -> i32 {
     let writable = |p: &str| if cfg!(windows) { !locked.iter().any(|d| under(p, d)) } else { can_write(p) };
     let exists = |p: &str| std::path::Path::new(p).exists();
     let fs = GuardFs { exists: &exists, writable: &writable, real: &real_path };
-    if let Some(out) = repo_guard(&root, &home, &allow, &sys, &fs, &read_stdin_json(), english()) {
+    let guarded = guarded_places(&home, &claude);
+    if let Some(out) = repo_guard(&root, &home, &allow, &sys, &guarded, &fs, &read_stdin_json(), english()) {
         println!("{out}");
     }
     0
+}
+
+/// 보호 목록 (사용자 결정 2026-12-16) — 에이전트가 고치면 경계 · 권한이 꺼지거나 우회되는 곳. 사람이 승인해도
+/// 열지 않는다(거부). 저장소 안 `.claude/settings*.json`은 repo_guard가 따로 본다. 읽기는 어디든 된다
+fn guarded_places(home: &str, claude: &str) -> Vec<String> {
+    if home.is_empty() {
+        return Vec::new();
+    }
+    let mut v: Vec<String> = [
+        // Claude Code 설정 — disableAllHooks · 허용 규칙 · MCP 서버
+        format!("{claude}/settings.json"),
+        format!("{claude}/settings.local.json"),
+        format!("{claude}/.claude.json"),
+        format!("{home}/.claude.json"),
+        // 셸 시작 파일 — PATH에서 shim을 빼면 셸 페인 claude의 경계가 빠진다
+        format!("{home}/.zshrc"),
+        format!("{home}/.zshenv"),
+        format!("{home}/.zprofile"),
+        format!("{home}/.zlogin"),
+        format!("{home}/.zlogout"),
+        format!("{home}/.bashrc"),
+        format!("{home}/.bash_profile"),
+        format!("{home}/.bash_login"),
+        format!("{home}/.bash_logout"),
+        format!("{home}/.profile"),
+        format!("{home}/.config/fish"),
+        // 원격 접속 · git 전역 설정(core.hooksPath · core.fsmonitor로 명령을 돌린다)
+        format!("{home}/.ssh"),
+        format!("{home}/.gitconfig"),
+        format!("{home}/.config/git"),
+    ]
+    .into();
+    // 사용자 ZDOTDIR의 zsh 시작 파일 — 셸 페인은 ZDOTDIR을 EQMUX 쪽으로 돌리고 원래 값을 EQMUX_USER_ZDOTDIR로 넘긴다
+    for z in ["EQMUX_USER_ZDOTDIR", "ZDOTDIR"].iter().filter_map(|k| std::env::var(k).ok()).filter(|z| !z.is_empty()) {
+        v.extend([".zshrc", ".zshenv", ".zprofile", ".zlogin"].map(|f| format!("{z}/{f}")));
+    }
+    // EQMUX 앱 데이터 — 훅 설정(hook-settings · guard-settings) · shim · 셸 시작 파일. 세션에는 그 안의 설정 파일 경로가 있다
+    let settings_dir = std::env::var("EQMUX_SETTINGS_FILE").ok().and_then(|f| Some(std::path::Path::new(&f).parent()?.to_string_lossy().into_owned()));
+    v.extend(settings_dir.filter(|d| !d.is_empty()));
+    const APP_ID: &str = "com.eqment.eqmux";
+    if cfg!(windows) {
+        if let Ok(a) = std::env::var("APPDATA") {
+            v.push(format!("{a}/{APP_ID}"));
+            v.push(format!("{a}/Microsoft/Windows/Start Menu/Programs/Startup")); // 로그인 때 도는 프로그램
+        }
+        // PowerShell 프로필 — 문서 폴더가 OneDrive로 옮겨졌을 수 있다
+        for docs in [Some(format!("{home}/Documents")), std::env::var("OneDrive").ok().map(|o| format!("{o}/Documents"))].into_iter().flatten() {
+            v.push(format!("{docs}/PowerShell"));
+            v.push(format!("{docs}/WindowsPowerShell"));
+        }
+    } else if cfg!(target_os = "macos") {
+        v.push(format!("{home}/Library/Application Support/{APP_ID}"));
+        v.push(format!("{home}/Library/LaunchAgents")); // 로그인 때 도는 프로그램
+    } else {
+        let data = std::env::var("XDG_DATA_HOME").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| format!("{home}/.local/share"));
+        v.push(format!("{data}/{APP_ID}"));
+        v.push(format!("{home}/.config/autostart"));
+    }
+    v
 }
 
 /// 판정이 묻는 파일 시스템 — 시험에서 가짜로 바꾼다
@@ -839,42 +908,58 @@ impl Scan {
             self.segs.push(std::mem::take(&mut self.seg));
         }
     }
-    /// 경로 후보 낱말과, 그것이 '돌릴 프로그램' 자리(run_slots)인가. 낱말 자체와, 경로로 시작하지 않는
+    /// 경로 후보 낱말 — (단계 번호, 낱말, '돌릴 프로그램' 자리(run_slots)인가). 낱말 자체와, 경로로 시작하지 않는
     /// 낱말의 조각(`--path=D:/x`, `bash -c "cat D:/x"`, `open('D:/x','w')`)이다 — 조각은 낱말의 자리를 따른다.
-    /// `"C:\Program Files\x"`는 쪼개지 않는다. 리다이렉트 대상은 쓰기 자리다
-    fn tokens(&self) -> Vec<(&str, bool)> {
+    /// `"C:\Program Files\x"`는 쪼개지 않는다. 리다이렉트 대상은 단계 번호가 없고 쓰기 자리다
+    fn tokens(&self) -> Vec<Token<'_>> {
         let mut out = Vec::new();
-        for seg in &self.segs {
+        for (si, seg) in self.segs.iter().enumerate() {
             let run = run_slots(seg);
             for (i, w) in seg.iter().enumerate() {
-                push_token(&mut out, w, run.contains(&i));
+                push_token(&mut out, Some(si), w, run.contains(&i));
             }
         }
         for r in &self.redirects {
-            push_token(&mut out, r, false);
+            push_token(&mut out, None, r, false);
         }
         out
     }
 }
 
-fn push_token<'a>(out: &mut Vec<(&'a str, bool)>, w: &'a str, run: bool) {
-    out.push((w, run));
+/// 경로 후보 낱말 하나 — 나온 단계(리다이렉트면 None), 낱말, 돌릴 프로그램 자리인가
+type Token<'a> = (Option<usize>, &'a str, bool);
+
+fn push_token<'a>(out: &mut Vec<Token<'a>>, seg: Option<usize>, w: &'a str, run: bool) {
+    out.push((seg, w, run));
     // 쓸 곳을 받는 짧은 옵션에 붙은 경로 (`cp -t/밖` · `sort -o/밖` · `gcc -o/밖`) — 낱말이 `-`로 시작해 경로로
     // 보이지 않았다. -o · -t만 본다 — `-I/usr/local/include` · `-L/opt/homebrew/lib`는 읽는 자리라 걸면 빌드가 막힌다
     if let Some(glued) = w.strip_prefix("-o").or_else(|| w.strip_prefix("-t")) {
         if path_start(glued) {
-            out.push((glued, run));
+            out.push((seg, glued, run));
         }
     }
     if !path_start(w) {
         out.extend(
-            w.split(|c: char| c.is_whitespace() || "'\"(),;=[]".contains(c)).filter(|t| !t.is_empty()).map(|t| (t, run)),
+            w.split(|c: char| c.is_whitespace() || "'\"(),;=[]".contains(c)).filter(|t| !t.is_empty()).map(|t| (seg, t, run)),
         );
     }
 }
 
 fn path_start(t: &str) -> bool {
     t.starts_with(['/', '\\', '~']) || t.get(1..2) == Some(":")
+}
+
+/// 홈을 가리키는 변수로 시작하는 경로면 그 뒤 (`$HOME/.zshrc` → `/.zshrc`) — norm_path가 `~`로 바꿔 푼다.
+/// 모르는 변수는 풀지 않는다(안의 상대 경로로 보인다 — 휴리스틱의 한계)
+fn home_var_rest(raw: &str) -> Option<&str> {
+    // bash 변수는 대소문자를 가린다(`$home`은 다른 변수다) — PowerShell `$env:`와 cmd `%…%`는 가리지 않는다
+    let exact = ["$HOME", "${HOME}"];
+    let folded = ["$env:userprofile", "${env:userprofile}", "$env:home", "%userprofile%"];
+    let n = exact.iter().find(|v| raw.starts_with(**v)).map(|v| v.len()).or_else(|| {
+        folded.iter().find(|v| raw.get(..v.len()).is_some_and(|h| h.eq_ignore_ascii_case(v))).map(|v| v.len())
+    })?;
+    let rest = &raw[n..];
+    (rest.is_empty() || rest.starts_with(['/', '\\'])).then_some(rest)
 }
 
 /// `이름=값` 꼴 — 환경 변수 대입
@@ -943,11 +1028,20 @@ fn run_slots(seg: &[String]) -> Vec<usize> {
 fn scan_cmd(cmd: &str) -> Scan {
     let mut s = Scan::default();
     let mut q: Option<char> = None;
+    let mut brace = false; // `${…}` 변수 — 중괄호가 단계를 끊지 않게 낱말에 남긴다
     for c in cmd.chars() {
         match q {
             Some(qc) if c == qc => q = None,
             Some(_) => s.word.push(c),
             None if c == '"' || c == '\'' => q = Some(c),
+            None if c == '{' && s.word.ends_with('$') => {
+                s.word.push(c);
+                brace = true;
+            }
+            None if c == '}' && brace => {
+                s.word.push(c);
+                brace = false;
+            }
             None if c == '(' && !s.word.is_empty() => {
                 s.word.push('(');
                 s.seg();
@@ -1168,6 +1262,129 @@ fn git_read_only(args: &[String]) -> bool {
     true
 }
 
+/// git 하위 명령과 그 뒤 인자 — 전역 옵션(`-C 폴더` · `--git-dir 폴더` · `-c 키=값`)을 건너뛴다
+fn git_sub(args: &[String]) -> Option<(&str, &[String])> {
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        match a.as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
+            a if a.starts_with('-') => i += 1,
+            sub => return Some((sub, &args[i + 1..])),
+        }
+    }
+    None
+}
+
+/// 지우거나 옮기는 명령 (소문자, 확장자 뗀 이름) — 유닉스 · PowerShell(별칭 포함) · cmd
+const DELETE_VERBS: &[&str] = &[
+    "rm", "rmdir", "unlink", "shred", "srm", "trash", "rimraf", "mv", "remove-item", "ri", "del", "erase", "rd",
+    "move-item", "mi", "move",
+];
+/// 코드를 문자열로 받아 도는 셸 — 그 코드 속 지우기도 본다
+const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"];
+
+/// 이 단계는 지우거나 옮기는가 (사용자 결정 2026-12-16 — 밖이 걸린 명령이면 거부한다. 되돌릴 수 없다).
+/// 변수 · eval로 돌리는 명령은 무엇인지 몰라 지우기로 본다. 셸에 넘긴 코드(`bash -c '…'`)는 한 겹 더 훑는다
+fn seg_deletes(seg: &[String], ps: bool, depth: u8) -> bool {
+    if seg.first().is_some_and(|w| w == "&") && seg.get(1).is_some_and(|w| w.starts_with('$')) {
+        return true; // `& $c x` — 변수에 든 명령
+    }
+    // 메서드 호출 — `(Get-Item x).Delete()` · `[IO.File]::Delete(…)` · `.MoveTo(…)` · `[IO.Directory]::Move(…)`
+    if seg.iter().any(|w| {
+        let w = w.to_lowercase();
+        w.ends_with("delete(") || w.ends_with("moveto(") || w.ends_with("::move(")
+    }) {
+        return true;
+    }
+    let v = verb_at(seg);
+    let Some(verb) = seg.get(v) else { return false };
+    let args = &seg[v + 1..];
+    let deleter = |w: &String| DELETE_VERBS.contains(&cmd_name(w).as_str());
+    match cmd_name(verb).as_str() {
+        n if DELETE_VERBS.contains(&n) => true,
+        "find" => {
+            args.iter().any(|a| a == "-delete")
+                || args.windows(2).any(|w| matches!(w[0].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") && deleter(&w[1]))
+        }
+        "xargs" | "parallel" => args.iter().any(deleter),
+        "rsync" => args.iter().any(|a| a.starts_with("--delete") || a.starts_with("--remove-source-files")),
+        "git" => git_sub(args).is_some_and(|(s, _)| matches!(s, "clean" | "rm" | "mv")),
+        "eval" | "invoke-expression" | "iex" => true,
+        "foreach-object" | "%" => args.iter().any(|a| matches!(a.to_lowercase().as_str(), "delete" | "moveto")),
+        n if SHELLS.contains(&n) && depth < 2 => {
+            let inner_ps = matches!(n, "pwsh" | "powershell");
+            args.iter()
+                .position(|a| matches!(a.to_lowercase().as_str(), "-c" | "-command" | "/c" | "/k"))
+                .and_then(|i| args.get(i + 1))
+                .is_some_and(|code| scan_cmd(code).segs.iter().any(|s| seg_deletes(s, inner_ps, depth + 1)))
+        }
+        _ => !ps && verb.starts_with('$'), // bash `$c x` — 변수에 든 명령
+    }
+}
+
+/// 경로 없이 보호 목록을 고치는 명령 — `git config --global …`(~/.gitconfig) · `claude config|mcp|plugin …`(Claude 설정).
+/// 고치는 꼴이면 사람이 읽을 이름을 돌려준다
+fn config_write(seg: &[String]) -> Option<String> {
+    let v = verb_at(seg);
+    let name = cmd_name(seg.get(v)?);
+    let args = &seg[v + 1..];
+    match name.as_str() {
+        "git" => {
+            let (sub, rest) = git_sub(args)?;
+            (sub == "config" && git_config_global_write(rest)).then(|| "git config --global".to_string())
+        }
+        "claude" => {
+            let mut pos = args.iter().map(String::as_str).filter(|a| !a.starts_with('-'));
+            let (sub, act) = (pos.next()?, pos.next());
+            let read = match sub {
+                "config" => matches!(act, None | Some("get" | "list" | "ls")),
+                "mcp" => matches!(act, None | Some("list" | "get" | "serve")),
+                "plugin" | "plugins" => matches!(act, None | Some("list" | "validate")),
+                _ => true, // `claude -p "…"` 같은 대화 — 프롬프트 문자열이 여기 온다
+            };
+            (!read).then(|| format!("claude {sub}"))
+        }
+        _ => None,
+    }
+}
+
+/// `git config`의 인자가 전역(--global · --system) 설정을 고치는 꼴인가. 읽기(--get · --list · `get` · 키 하나)는 아니다
+fn git_config_global_write(args: &[String]) -> bool {
+    if !args.iter().any(|a| a == "--global" || a == "--system") {
+        return false;
+    }
+    let (mut pos, mut write, mut read) = (Vec::new(), false, false);
+    let mut it = args.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        match a {
+            "--type" | "--default" | "--file" | "-f" | "--blob" | "--comment" | "--value" | "--url" => {
+                it.next();
+            }
+            "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "--get-color" | "--get-colorbool" | "--list" | "-l" => {
+                read = true
+            }
+            "--unset" | "--unset-all" | "--add" | "--replace-all" | "--rename-section" | "--remove-section" | "--edit" | "-e" => {
+                write = true
+            }
+            a if a.starts_with('-') => {}
+            p => pos.push(p),
+        }
+    }
+    write
+        || (!read
+            && match pos.first() {
+                Some(&("get" | "list")) => false,
+                Some(&("set" | "unset" | "rename-section" | "remove-section" | "edit")) => true,
+                _ => pos.len() >= 2, // `git config --global 키 값`
+            })
+}
+
+/// git이 파일 내용을 고치지 않는 하위 명령 — 보호된 파일 이름이 나와도 쓰기가 아니다 (`git add .claude/settings.json`)
+fn git_stages(seg: &[String]) -> bool {
+    let v = verb_at(seg);
+    seg.get(v).is_some_and(|w| cmd_name(w) == "git") && git_sub(&seg[v + 1..]).is_some_and(|(s, _)| matches!(s, "add" | "commit"))
+}
+
 /// 정규화된 절대 경로의 맨 윗 폴더 (`d:/a/b` → `d:/a`, `/a/b` → `/a`). 루트 자체면 None
 fn top_dir(p: &str) -> Option<String> {
     let mut segs = p.split('/');
@@ -1175,13 +1392,26 @@ fn top_dir(p: &str) -> Option<String> {
     Some(format!("{a}/{b}"))
 }
 
-/// 판정 본체. 걸리면 PreToolUse 거부 JSON. `allow`는 쓰기도 되는 곳(엔진 작업 폴더·임시 폴더),
-/// `sys`는 도구가 사는 곳(시스템 폴더 — 홈의 점 폴더는 따로 본다)이다. 경로는 모두 실제 경로로 비교한다
+/// 경계 판정 (사용자 결정 2026-12-16) — 통과는 repo_guard가 None으로 낸다
+enum Verdict {
+    /// 사람에게 묻는다 — 밖 쓰기 · 밖 경로를 받는데 읽기인지 모르는 명령. 사유는 승인 창에서 사람이 읽는다
+    Ask(String),
+    /// 밖이 걸린 명령의 지우기 · 옮기기. 사유는 에이전트가 읽는다
+    Delete(String),
+    /// 보호 목록 — 경계 · 권한을 끄거나 우회할 수 있는 곳
+    Guarded(String),
+}
+
+/// 판정 본체 — 걸리면 PreToolUse 결정 JSON(묻기 ask · 거부 deny), 통과면 None. `allow`는 쓰기도 되는 곳(엔진 작업
+/// 폴더·임시 폴더·통합 폴더), `sys`는 도구가 사는 곳(시스템 폴더 — 홈의 점 폴더는 따로 본다), `guarded`는 보호
+/// 목록(guarded_places)이다. 경로는 모두 실제 경로로 비교한다
+#[allow(clippy::too_many_arguments)]
 fn repo_guard(
     root: &str,
     home: &str,
     allow: &[String],
     sys: &[String],
+    guarded: &[String],
     fs: &GuardFs,
     payload: &serde_json::Value,
     en: bool,
@@ -1192,8 +1422,24 @@ fn repo_guard(
     let dir = |d: &str| (fs.real)(&norm_path(d, d, home));
     let open: Vec<String> = std::iter::once(root).chain(allow.iter().map(String::as_str)).map(dir).collect();
     let allowed = |p: &str| open.iter().any(|d| under(p, d));
-    let raw: String = match tool {
+    // 루트로 풀리는 항목(빈 값)은 버린다 — 남으면 모든 경로가 보호된다
+    let locked: Vec<String> = guarded.iter().map(|g| dir(g)).filter(|g| top_dir(g).is_some()).collect();
+    let root_r = dir(root);
+    // 저장소 안이라도 Claude 프로젝트 설정은 보호한다 — disableAllHooks · 허용 규칙이 다음 세션의 경계를 끈다.
+    // 워크트리 세션(<repo>/.eqmux/worktrees/…)과 하위 폴더에서 띄운 claude의 것까지 저장소 아래 전부
+    let protected = |p: &str| {
+        locked.iter().any(|g| under(p, g))
+            || (under(p, &root_r) && (p.ends_with("/.claude/settings.json") || p.ends_with("/.claude/settings.local.json")))
+    };
+    let verdict = match tool {
         "Bash" | "PowerShell" => {
+            let cmd = payload["tool_input"]["command"].as_str()?;
+            let scan = scan_cmd(cmd);
+            let ps = tool == "PowerShell";
+            // 경로 없이 보호 목록을 고치는 명령은 밖이 걸리지 않아도 거부한다
+            if let Some(name) = scan.segs.iter().find_map(|s| config_write(s)) {
+                return Some(decision(Verdict::Guarded(name), root, en));
+            }
             let tools: Vec<String> = sys.iter().map(|s| dir(s)).collect();
             let home_r = (!home.is_empty()).then(|| dir(home));
             // 도구가 사는 곳 — 시스템 폴더와 홈의 점 폴더(~/.cargo · ~/.nvm · ~/.claude …)
@@ -1203,35 +1449,53 @@ fn repo_guard(
                         p.strip_prefix(&format!("{}/", h.trim_end_matches('/'))).is_some_and(|r| r.starts_with('.'))
                     })
             };
-            // 밖을 가리키는 경로 낱말인가. `run` = 돌릴 프로그램 자리 (Scan::tokens). 상대 경로도 실제 경로로
-            // 푼다 — 저장소 안의 링크가 밖을 가리킬 수 있다 (B336)
-            let outside = |t: &str, run: bool| {
-                let abs = path_start(t);
-                let Some(top) = top_dir(&norm_path(base, t, home)) else { return false };
-                if abs && !t.starts_with('~') && !(fs.exists)(&top) {
-                    return false;
+            // 경로 낱말 → 실제 경로. 상대 경로도 푼다 — 저장소 안의 링크가 밖을 가리킬 수 있다 (B336).
+            // 맨 윗 폴더가 없는 절대 경로는 경로가 아닌 낱말이다(`'/api/'` 같은 정규식 · URL 조각)
+            let resolve = |t: &str| {
+                let top = top_dir(&norm_path(base, t, home))?;
+                if path_start(t) && !t.starts_with('~') && !(fs.exists)(&top) {
+                    return None;
                 }
-                let p = real(t);
-                // 도구가 사는 곳은 돌릴 때와, 사용자가 고칠 수 없는 곳일 때만 봐준다 (B341)
-                !allowed(&p) && !(tool_home(&p) && (run || !(fs.writable)(&p)))
+                Some(real(t))
             };
-            let scan = scan_cmd(payload["tool_input"]["command"].as_str()?);
+            let tokens = scan.tokens();
+            // 보호 목록을 쓰는 자리인가 — 리다이렉트 대상, 또는 읽기가 아닌 단계의 인자. 돌릴 프로그램 자리
+            // (`source ~/.zshrc`)와 복사의 원본, 파일을 고치지 않는 git add · commit은 아니다
+            let writes_to = |si: Option<usize>, t: &str, run: bool| {
+                let Some(i) = si else { return true };
+                let s = &scan.segs[i];
+                !run && !seg_read_only(s, ps) && !git_stages(s) && copy_dest(s, ps).is_none_or(|d| d == t)
+            };
+            if let Some(&(_, t, _)) =
+                tokens.iter().find(|&&(si, t, run)| writes_to(si, t, run) && resolve(t).is_some_and(|p| protected(&p)))
+            {
+                return Some(decision(Verdict::Guarded(t.to_string()), root, en));
+            }
+            // 밖을 가리키는 경로 낱말인가. `run` = 돌릴 프로그램 자리 (Scan::tokens).
+            // 도구가 사는 곳은 돌릴 때와, 사용자가 고칠 수 없는 곳일 때만 봐준다 (B341)
+            let outside = |t: &str, run: bool| {
+                resolve(t).is_some_and(|p| !allowed(&p) && !(tool_home(&p) && (run || !(fs.writable)(&p))))
+            };
             // 작업 폴더가 이미 밖이면 상대 경로가 모두 밖이다
             let cwd_out = !allowed(&real(base));
-            let hit = scan.tokens().into_iter().find(|&(t, run)| outside(t, run)).map(|(t, _)| t.to_string());
+            let hit = tokens.iter().find(|&&(_, t, run)| outside(t, run)).map(|&(_, t, _)| t.to_string());
             let hit = hit.or_else(|| cwd_out.then(|| base.to_string()))?;
             // 밖이 걸렸다 — 모든 단계가 읽기(또는 밖 → 안 복사)이고 밖으로 가는 리다이렉트가 없으면 통과.
-            // 복사는 대상이 안일 때만이다. 디렉터리를 옮기는 단계가 있으면 상대 대상이 어디인지 몰라 복사를 받지 않는다
-            let ps = tool == "PowerShell";
+            // 복사는 대상이 안일 때만이다. 디렉터리를 옮기는 단계가 있으면 상대 대상이 어디인지 몰라 복사를 받지 않는다.
             // 명령 치환(백틱 · `$(`)이 있으면 단계가 쪼개져 대상의 뒷부분이 안 보인다 — 복사를 받지 않는다
-            let raw_cmd = payload["tool_input"]["command"].as_str().unwrap_or_default();
-            let moves = scan.segs.iter().any(|s| seg_changes_dir(s)) || raw_cmd.contains('`') || raw_cmd.contains("$(");
+            let moves = scan.segs.iter().any(|s| seg_changes_dir(s)) || cmd.contains('`') || cmd.contains("$(");
             let copy_in = |s: &[String]| !moves && copy_dest(s, ps).is_some_and(|d| !outside(d, false));
             let to_out = scan.redirects.iter().find(|r| outside(r, false) || (cwd_out && !path_start(r) && *r != "$null"));
             if to_out.is_none() && scan.segs.iter().all(|s| seg_read_only(s, ps) || copy_in(s)) {
                 return None;
             }
-            to_out.cloned().unwrap_or(hit)
+            // 지우기 · 옮기기가 든 명령은 거부, 나머지 밖 쓰기는 사람에게 묻는다. 지우는 단계가 밖을 가리키는지는
+            // 가르지 않는다 — `ls 밖 | xargs rm`처럼 경로가 파이프로 건너간다
+            if scan.segs.iter().any(|s| seg_deletes(s, ps, 0)) {
+                Verdict::Delete(hit)
+            } else {
+                Verdict::Ask(to_out.cloned().unwrap_or(hit))
+            }
         }
         _ => {
             // 읽기 도구(Read·Grep·Glob)는 어디든 통과한다 — 쓰기 도구만 본다
@@ -1241,36 +1505,81 @@ fn repo_guard(
                 _ => return None,
             };
             let raw = payload["tool_input"][key].as_str().filter(|s| !s.is_empty())?;
-            if allowed(&real(raw)) {
+            let p = real(raw);
+            if protected(&p) {
+                Verdict::Guarded(raw.to_string())
+            } else if allowed(&p) {
                 return None;
+            } else {
+                Verdict::Ask(raw.to_string())
             }
-            raw.to_string()
         }
     };
-    let reason = if en {
-        format!(
-            "Blocked: {raw} is outside the assigned repository ({root}). Outside it you may only read \
-             (Read/Grep/Glob, cat, Get-Content, rg, git log …) or copy into this repository (cp/Copy-Item with \
-             the destination inside) — make changes only inside this repository or the shared folder ~/.eqmux/shared."
-        )
-    } else {
-        format!(
-            "막음: {raw} 는 배정된 저장소({root}) 밖이다. 밖은 읽기(Read·Grep·Glob, cat·Get-Content·rg·git log 등)와 \
-             이 저장소 안으로 복사(대상이 안인 cp·Copy-Item)만 된다 — 고치는 일은 이 저장소 안이나 통합 관리 폴더(~/.eqmux/shared)에서만 한다."
-        )
+    Some(decision(verdict, root, en))
+}
+
+/// 판정 → PreToolUse 결정 JSON. 묻기의 사유는 사람이 승인 창에서, 거부의 사유는 에이전트가 읽는다
+fn decision(v: Verdict, root: &str, en: bool) -> String {
+    let (kind, reason) = match (v, en) {
+        (Verdict::Ask(raw), false) => (
+            "ask",
+            format!(
+                "EQMUX 저장소 경계: {raw} 는 배정된 저장소({root}) 밖이다. 밖을 고치거나, 밖 경로를 받는데 읽기만 하는지 \
+                 알 수 없는 명령이다 — 허용하면 이번 한 번 실행된다."
+            ),
+        ),
+        (Verdict::Ask(raw), true) => (
+            "ask",
+            format!(
+                "EQMUX repository boundary: {raw} is outside the assigned repository ({root}). This changes something \
+                 outside it, or takes an outside path without being a known read-only command — allowing runs it this once."
+            ),
+        ),
+        (Verdict::Delete(raw), false) => (
+            "deny",
+            format!(
+                "막음: {raw} 는 배정된 저장소({root}) 밖이다. 밖이 걸린 명령에서 지우기 · 옮기기(rm · mv · find -delete · \
+                 Remove-Item 등)는 하지 않는다 — 밖을 지워야 하면 사람에게 부탁한다. 저장소 안만 지우는 것이면 밖 경로가 든 \
+                 명령과 나눠서 따로 실행한다. 밖을 고치는 다른 일은 사람의 승인을 받아 실행된다."
+            ),
+        ),
+        (Verdict::Delete(raw), true) => (
+            "deny",
+            format!(
+                "Blocked: {raw} is outside the assigned repository ({root}). Deleting or moving (rm, mv, find -delete, \
+                 Remove-Item …) is never done in a command that touches outside paths — ask the human to do it. If you only \
+                 delete inside this repository, run that as a separate command without outside paths. Other changes \
+                 outside go to the human for approval."
+            ),
+        ),
+        (Verdict::Guarded(raw), false) => (
+            "deny",
+            format!(
+                "막음: {raw} 는 보호된 설정이다(Claude 설정 · 저장소의 .claude/settings*.json · EQMUX 앱 데이터 · 셸 시작 \
+                 파일 · ~/.ssh · 로그인 항목 · git 전역 설정). 경계와 권한이 걸린 곳이라 에이전트가 고치지 않는다 — 바꿔야 \
+                 하면 사람에게 부탁한다. 읽기는 된다."
+            ),
+        ),
+        (Verdict::Guarded(raw), true) => (
+            "deny",
+            format!(
+                "Blocked: {raw} is a protected setting (Claude settings, the repository's .claude/settings*.json, EQMUX \
+                 app data, shell startup files, ~/.ssh, login items, global git config). The boundary and permissions \
+                 depend on it, so agents never change it — ask the human. Reading is fine."
+            ),
+        ),
     };
-    Some(
-        serde_json::json!({
-            "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason }
-        })
-        .to_string(),
-    )
+    serde_json::json!({
+        "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": kind, "permissionDecisionReason": reason }
+    })
+    .to_string()
 }
 
 /// 비교용 절대 경로 — 구분자 `/`, `~`·상대 경로 풀기, `.`·`..` 접기, Git Bash 꼴(`/d/x`)은 드라이브로.
 /// Windows는 대소문자를 접는다. 루트 위로 넘친 `..`은 드라이브까지 먹어 밖으로 판정된다(안전한 쪽)
 fn norm_path(base: &str, raw: &str, home: &str) -> String {
-    let mut p = raw.replace('\\', "/");
+    // `$HOME/x` · `$env:USERPROFILE\x` · `%USERPROFILE%\x`는 `~/x`로 본다
+    let mut p = home_var_rest(raw).map_or_else(|| raw.to_string(), |rest| format!("~{rest}")).replace('\\', "/");
     if let Some(rest) = p.strip_prefix("~/").or((p == "~").then_some("")) {
         p = format!("{}/{rest}", home.replace('\\', "/"));
     }
@@ -1631,7 +1940,7 @@ mod tests {
         let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
         let call = |tool: &str, input: serde_json::Value| {
             let p = serde_json::json!({ "tool_name": tool, "tool_input": input, "cwd": "/w/app/src" });
-            repo_guard("/w/app", "/home/u", &allow, &sys, &fs, &p, false)
+            repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, false)
         };
         let fp = |p: &str| serde_json::json!({ "file_path": p });
         assert_eq!(call("Read", fp("/w/app/src/x.ts")), None);
@@ -1642,12 +1951,16 @@ mod tests {
         assert_eq!(call("Read", fp("/w/other/x.ts")), None);
         assert_eq!(call("Grep", serde_json::json!({ "pattern": "x", "path": "/w" })), None);
         assert_eq!(call("Glob", serde_json::json!({ "pattern": "/w/other/**" })), None);
-        // 쓰기 도구는 밖이면 막는다
-        for bad in ["/w/other/x.ts", "/w/apple/x.ts", "../../etc/passwd", "/w/app/../other", "~/.ssh/id_rsa", "/usr/lib/x"] {
-            let out = call("Edit", fp(bad)).unwrap_or_else(|| panic!("{bad}가 통과했다"));
-            assert!(out.contains(r#""permissionDecision":"deny""#) && out.contains("안으로 복사"), "{out}");
+        // 쓰기 도구는 밖이면 사람에게 묻는다 (2026-12-16) — 보호 목록은 거부
+        for out_of_repo in ["/w/other/x.ts", "/w/apple/x.ts", "../../etc/passwd", "/w/app/../other", "/usr/lib/x"] {
+            let out = call("Edit", fp(out_of_repo));
+            assert_eq!(guard_kind(&out), "ask", "{out_of_repo}: {out:?}");
+            assert!(out.unwrap().contains("이번 한 번"));
         }
-        assert!(call("NotebookEdit", serde_json::json!({ "notebook_path": "/w/other/a.ipynb" })).is_some());
+        let out = call("Edit", fp("~/.ssh/id_rsa"));
+        assert_eq!(guard_kind(&out), "deny");
+        assert!(out.unwrap().contains("보호된 설정"));
+        assert_eq!(guard_kind(&call("NotebookEdit", serde_json::json!({ "notebook_path": "/w/other/a.ipynb" }))), "ask");
         // Bash·PowerShell — 밖을 건드리지 않는 명령은 무엇이든, 밖을 건드리면 읽기 명령만
         let sh = |cmd: &str| call("PowerShell", serde_json::json!({ "command": cmd }));
         for ok in [
@@ -1677,55 +1990,72 @@ mod tests {
         ] {
             assert_eq!(sh(ok), None, "{ok}");
         }
-        for bad in [
+        // 밖이 걸린 명령의 지우기 · 옮기기는 거부한다 (2026-12-16)
+        for del in [
             "rm -rf /w/other",
+            "cd /w/other && rm x",
+            "find /w/other -delete",
+            "find /w/other -name '*.log' -exec rm {} +",
+            "ls /w/other | xargs rm",
+            "mv /w/other/a docs/",
+            "git -C /w/apple clean -fdx",
+            r#"Remove-Item "D:\My Repo\x.txt""#,
+            r#"$d = "/w/other"; Remove-Item "$d/x""#,
+            r"Get-ChildItem /w/other | ForEach-Object { Remove-Item $_ }",
+            r"Get-ChildItem /w/other | % Delete",
+            r"(Get-Item /w/other/x).Delete()",
+            r"[IO.File]::Delete('/w/other/x')",
+            "bash -c 'rm -rf /w/other'",
+            "eval \"rm -rf /w/other\"",
+        ] {
+            let out = sh(del);
+            assert_eq!(guard_kind(&out), "deny", "{del}: {out:?}");
+            assert!(out.unwrap().contains("지우기 · 옮기기"));
+        }
+        // 그 밖의 밖 쓰기와, 밖 경로를 받는데 읽기인지 모르는 명령은 사람에게 묻는다
+        for write in [
             "echo hi > /w/other/x",
             "cat a >> ../../other/log",
             "cp src/x.ts /w/other/",
-            "cd /w/other && rm x",
             "cd /w/other; git commit -am x",
             "git -C /w/apple push",
             "git -c core.fsmonitor=x -C /w/apple status",
             "sed -i 's/a/b/' /w/other/x",
             "sed -ni 's/a/b/p' /w/other/x",
-            "find /w/other -delete",
             "sort -o /w/other/x a",
-            r#"Remove-Item "D:\My Repo\x.txt""#,
-            r#"$d = "/w/other"; Remove-Item "$d/x""#,
             r#"python -c "open('/w/other/x','w').write('')""#,
-            r"Get-ChildItem /w/other | ForEach-Object { Remove-Item $_ }",
-            r"Get-ChildItem /w/other | % Delete",
-            r"(Get-Item /w/other/x).Delete()",
             "Get-Content a | Set-Content /w/other/b",
             "cat /w/other/a | tee b",
+            "python3 scripts/convert.py /w/other/data.csv",
+            "unzip /w/other/assets.zip -d public/assets",
+            "cd /w/other && npm test",
         ] {
-            let out = sh(bad).unwrap_or_else(|| panic!("{bad}가 통과했다"));
-            assert!(out.contains(r#""permissionDecision":"deny""#), "{out}");
+            assert_eq!(guard_kind(&sh(write)), "ask", "{write}");
         }
-        // 변수에 든 명령 실행 — PowerShell `& $c`, bash `$c`
-        assert!(sh(r#"$c = "Remove-Item"; & $c /w/other/x"#).is_some());
+        // 변수에 든 명령 실행 — PowerShell `& $c`, bash `$c`. 무엇인지 몰라 지우기로 본다
+        assert_eq!(guard_kind(&sh(r#"$c = "Remove-Item"; & $c /w/other/x"#)), "deny");
         let bash = |cmd: &str| call("Bash", serde_json::json!({ "command": cmd }));
-        assert!(bash("c=rm; $c /w/other/x").is_some());
+        assert_eq!(guard_kind(&bash("c=rm; $c /w/other/x")), "deny");
         assert_eq!(bash("cat /w/other/x && git status"), None);
-        // 작업 폴더가 이미 밖이면 상대 경로 쓰기도 막는다
+        // 작업 폴더가 이미 밖이면 상대 경로도 밖이다
         let at = |cwd: &str, cmd: &str| {
             let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": cwd });
-            repo_guard("/w/app", "/home/u", &allow, &sys, &fs, &p, false)
+            repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, false)
         };
         assert_eq!(at("/w/other", "ls && cat a.txt"), None);
-        assert!(at("/w/other", "rm a.txt").is_some());
-        assert!(at("/w/other", "echo x > a.txt").is_some());
+        assert_eq!(guard_kind(&at("/w/other", "rm a.txt")), "deny");
+        assert_eq!(guard_kind(&at("/w/other", "echo x > a.txt")), "ask");
         let no = |_: &str| false;
         let fs_no = GuardFs { exists: &no, writable: &yes, real: &same };
         let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "rm /w/other/x" }, "cwd": "/w/app" });
-        assert_eq!(repo_guard("/w/app", "", &[], &[], &fs_no, &p, false), None, "없는 맨 윗 폴더 = 경로가 아닌 낱말");
+        assert_eq!(repo_guard("/w/app", "", &[], &[], &guard_locked(), &fs_no, &p, false), None, "없는 맨 윗 폴더 = 경로가 아닌 낱말");
         if cfg!(windows) {
             let p = serde_json::json!({ "tool_name": "Write", "tool_input": fp(r"d:\W\App\src\x.ts") });
-            assert_eq!(repo_guard("D:/w/app", "", &[], &[], &fs, &p, false), None, "대소문자·구분자 무시");
+            assert_eq!(repo_guard("D:/w/app", "", &[], &[], &guard_locked(), &fs, &p, false), None, "대소문자·구분자 무시");
             let p = serde_json::json!({ "tool_name": "Write", "tool_input": fp("/d/w/other.ts") });
-            assert!(repo_guard("D:/w/app", "", &[], &[], &fs, &p, false).is_some(), "Git Bash 꼴도 드라이브로");
+            assert!(repo_guard("D:/w/app", "", &[], &[], &guard_locked(), &fs, &p, false).is_some(), "Git Bash 꼴도 드라이브로");
             let p = serde_json::json!({ "tool_name": "PowerShell", "tool_input": { "command": r"Get-Content D:\w\App\x; del D:\W\other\y" } });
-            assert!(repo_guard("D:/w/app", "", &[], &[], &fs, &p, false).unwrap().contains(r"D:\\W\\other\\y")); // JSON 이스케이프
+            assert!(repo_guard("D:/w/app", "", &[], &[], &guard_locked(), &fs, &p, false).unwrap().contains(r"D:\\W\\other\\y")); // JSON 이스케이프
         }
         assert_eq!(crate::agent::repo_root(r"D:\w\app\.eqmux\worktrees\kai@w"), "D:/w/app");
         assert_eq!(crate::agent::repo_root("D:/w/app/"), "D:/w/app");
@@ -1743,14 +2073,14 @@ mod tests {
         let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
         let call = |tool: &str, input: serde_json::Value| {
             let p = serde_json::json!({ "tool_name": tool, "tool_input": input, "cwd": "/w/app" });
-            repo_guard("/w/app", "/home/u", &allow, &sys, &fs, &p, false)
+            repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, false)
         };
         // 통합 관리 폴더는 쓰기 도구 · 명령 모두 된다. 그 옆(~/.eqmux의 다른 파일)은 아니다
         let fp = |p: &str| serde_json::json!({ "file_path": p });
         assert_eq!(call("Write", fp("~/.eqmux/shared/references/references.md")), None);
         assert_eq!(call("Edit", fp("/home/u/.eqmux/shared/forms/report.md")), None);
-        assert!(call("Write", fp("/home/u/.eqmux/bus.sock")).is_some());
-        assert!(call("Write", fp("/home/u/.eqmux/shared-other/x")).is_some());
+        assert_eq!(guard_kind(&call("Write", fp("/home/u/.eqmux/bus.sock"))), "ask");
+        assert_eq!(guard_kind(&call("Write", fp("/home/u/.eqmux/shared-other/x"))), "ask");
         let bash = |cmd: &str| call("Bash", serde_json::json!({ "command": cmd }));
         let ps = |cmd: &str| call("PowerShell", serde_json::json!({ "command": cmd }));
         assert_eq!(bash("echo '- 새 항목' >> ~/.eqmux/shared/references/references.md"), None);
@@ -1779,7 +2109,8 @@ mod tests {
         ] {
             assert_eq!(ps(ok), None, "{ok}");
         }
-        for bad in [
+        // 대상을 확실히 안이라고 볼 수 없는 복사는 밖 쓰기다 — 사람에게 묻는다
+        for ask in [
             "cp docs/a.md /w/other/",                  // 안 → 밖
             "cp /w/other/a.md /w/third/",              // 밖 → 밖
             "cp -t /w/other docs/a.md",
@@ -1796,27 +2127,33 @@ mod tests {
             "gcc -o/w/other/x a.c",
             "cd /w/other && cp a.md b.md",             // 디렉터리 이동 뒤 상대 대상
             "cd docs && cp /w/other/a.md x.md",
-            "mv /w/other/a.md docs/",                  // 원본을 옮긴다
-            "rsync -a --remove-source-files /w/other/ docs/",
-            "cp /w/other/a.md docs/ && rm -rf /w/other",
             "cp /w/other/a.md docs/ > /w/other/log",
             "cp /w/other/a.md",                        // 대상 없음
-            // 밖 경로가 섞인 명령의 다른 단계는 읽기여야 한다 — 풀면 `d=/w/other; rm -rf $d`가 샌다. mkdir은 따로 돌린다
+            // 밖 경로가 섞인 명령의 다른 단계는 읽기여야 통과한다. mkdir은 따로 돌리면 묻지 않는다
             "mkdir -p docs/ref && cp /w/other/a.md docs/ref/",
         ] {
-            assert!(bash(bad).is_some(), "{bad}가 통과했다");
+            assert_eq!(guard_kind(&bash(ask)), "ask", "{ask}");
         }
-        for bad in [
+        // 원본을 옮기거나 지우는 것은 거부 — `d=/w/other; rm -rf $d`처럼 경로가 변수로 건너가도 명령 안에 밖이 있다
+        for del in [
+            "mv /w/other/a.md docs/",
+            "rsync -a --remove-source-files /w/other/ docs/",
+            "cp /w/other/a.md docs/ && rm -rf /w/other",
+            "d=/w/other; rm -rf $d",
+        ] {
+            assert_eq!(guard_kind(&bash(del)), "deny", "{del}");
+        }
+        for ask in [
             "Copy-Item docs/a.md -Destination /w/other",
             "Copy-Item /w/other/a.md -Destination docs -ToSession $s",
             "Copy-Item /w/other/a.md -Destination $env:USERPROFILE",
-            "Move-Item /w/other/a.md docs",
         ] {
-            assert!(ps(bad).is_some(), "{bad}가 통과했다");
+            assert_eq!(guard_kind(&ps(ask)), "ask", "{ask}");
         }
+        assert_eq!(guard_kind(&ps("Move-Item /w/other/a.md docs")), "deny");
         // 작업 폴더가 밖이면 상대 대상은 밖이다
         let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "cp /w/other/a.md b.md" }, "cwd": "/w/other" });
-        assert!(repo_guard("/w/app", "/home/u", &allow, &sys, &fs, &p, false).is_some());
+        assert_eq!(guard_kind(&repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, false)), "ask");
     }
 
     /// 시험용 경계 — 쓰기도 되는 곳(엔진·임시·/dev/null)과 도구가 사는 곳
@@ -1832,6 +2169,102 @@ mod tests {
         !(p.starts_with("/usr/") && !p.starts_with("/usr/local/")) && !p.to_lowercase().starts_with("c:/program files")
     }
 
+    /// 시험용 보호 목록 (guarded_places의 /home/u 판)
+    fn guard_locked() -> Vec<String> {
+        [
+            "/home/u/.claude/settings.json",
+            "/home/u/.claude.json",
+            "/home/u/.zshrc",
+            "/home/u/.ssh",
+            "/home/u/.gitconfig",
+            "/home/u/Library/LaunchAgents",
+            "/home/u/Library/Application Support/com.eqment.eqmux",
+        ]
+        .map(String::from)
+        .into()
+    }
+
+    /// 판정 종류 — 통과(None)는 allow, 아니면 결정 JSON의 permissionDecision
+    fn guard_kind(out: &Option<String>) -> String {
+        out.as_ref().map_or("allow".into(), |o| {
+            let v: serde_json::Value = serde_json::from_str(o).unwrap();
+            v["hookSpecificOutput"]["permissionDecision"].as_str().unwrap().to_string()
+        })
+    }
+
+    /// 보호 목록 (사용자 결정 2026-12-16) — 경계 · 권한을 끌 수 있는 곳은 안이든 밖이든, 경로 없는 명령으로든
+    /// 고치지 못한다(거부). 읽기 · git add는 된다. 홈을 가리키는 변수(`$HOME` · `$env:USERPROFILE`)도 홈으로 푼다
+    #[test]
+    fn repo_guard_protects_boundary_settings() {
+        let (allow, sys) = guard_dirs();
+        let yes = |_: &str| true;
+        let same = |p: &str| p.to_string();
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
+        let call = |tool: &str, input: serde_json::Value, en: bool| {
+            let p = serde_json::json!({ "tool_name": tool, "tool_input": input, "cwd": "/w/app" });
+            repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, en)
+        };
+        let write = |path: &str| guard_kind(&call("Write", serde_json::json!({ "file_path": path }), false));
+        // 저장소 안이라도 Claude 프로젝트 설정은 보호한다 — 워크트리 · 하위 폴더 것까지. 저장소 밖 임시 폴더 것은 아니다
+        assert_eq!(write(".claude/settings.local.json"), "deny");
+        assert_eq!(write("/w/app/.claude/settings.json"), "deny");
+        assert_eq!(write("/w/app/.eqmux/worktrees/kai@w/.claude/settings.json"), "deny");
+        assert_eq!(write("/w/app/.claude/agents/x.md"), "allow");
+        assert_eq!(write("/tmp/t/.claude/settings.json"), "allow");
+        // 엔진 설정은 거부, 그 옆의 CLAUDE.md · 스킬은 밖 쓰기라 묻는다
+        assert_eq!(write("/home/u/.claude/settings.json"), "deny");
+        assert_eq!(write("~/.claude.json"), "deny");
+        assert_eq!(write("/home/u/.claude/CLAUDE.md"), "ask");
+        assert_eq!(write("/home/u/.claude/skills/x/SKILL.md"), "ask");
+        assert_eq!(write("/home/u/Library/Application Support/com.eqment.eqmux/hook-settings.json"), "deny");
+        let bash = |cmd: &str| guard_kind(&call("Bash", serde_json::json!({ "command": cmd }), false));
+        let ps = |cmd: &str| guard_kind(&call("PowerShell", serde_json::json!({ "command": cmd }), false));
+        for (cmd, want) in [
+            // 보호된 파일을 쓰는 자리 · 읽는 자리
+            ("echo '{\"disableAllHooks\":true}' > .claude/settings.local.json", "deny"),
+            ("jq '.permissions.allow += [\"Bash\"]' .claude/settings.json > t && mv t .claude/settings.json", "deny"),
+            ("sed -i '' s/a/b/ .claude/settings.json", "deny"),
+            ("cat .claude/settings.json && jq . .claude/settings.local.json > /tmp/s.json", "allow"),
+            ("git add .claude/settings.json && git commit -m 'settings'", "allow"),
+            ("source ~/.zshrc && npm test", "allow"),
+            ("cp ~/.gitconfig docs/gitconfig.example", "allow"), // 보호된 파일을 원본으로 복사해 오기는 된다
+            ("cp docs/gitconfig ~/.gitconfig", "deny"),
+            // 경로 없이 보호 목록을 고치는 명령
+            ("git config --global user.name X", "deny"),
+            ("git config set --global core.hooksPath /tmp/h", "deny"),
+            ("git -C /w/app config --global --unset user.name", "deny"),
+            ("git config --global user.name", "allow"),
+            ("git config --global --get user.name", "allow"),
+            ("git config --global --list", "allow"),
+            ("git config --global --type bool core.x", "allow"),
+            ("git config user.name X", "allow"), // 저장소 설정
+            ("claude mcp add x -- npx y", "deny"),
+            ("claude config set -g theme dark", "deny"),
+            ("claude plugin install x", "deny"),
+            ("claude mcp list", "allow"),
+            ("claude -p 'fix the bug'", "allow"),
+            // 홈을 가리키는 변수
+            ("echo x >> $HOME/.zshrc", "deny"),
+            ("echo x >> ${HOME}/.zshrc", "deny"),
+            ("echo x >> \"$HOME/.ssh/config\"", "deny"),
+            ("cat $HOME/.zshrc", "allow"),
+            ("rm -rf $HOME/Desktop/x", "deny"),
+            ("cp a.md $HOME/Desktop/", "ask"),
+            ("echo $home/x > a", "allow"), // `$home`은 다른 변수다
+        ] {
+            assert_eq!(bash(cmd), want, "{cmd}");
+        }
+        assert_eq!(ps(r"Set-Content $env:USERPROFILE\.ssh\config x"), "deny");
+        assert_eq!(ps(r"Get-Content $env:USERPROFILE\.ssh\config"), "allow");
+        // 밖이 걸린 명령의 지우기는 그 지우기가 안을 향해도 거부한다 — 따로 돌리라고 안내한다
+        assert_eq!(bash("cat /w/other/a && rm -rf build"), "deny");
+        assert_eq!(bash("rm -rf build"), "allow");
+        assert_eq!(bash("rsync -a --delete /w/other/ docs/"), "deny");
+        // 묻기의 사유는 사람이 읽는다 (표시 언어)
+        let out = call("Write", serde_json::json!({ "file_path": "/w/other/x" }), true).unwrap();
+        assert!(out.contains(r#""permissionDecision":"ask""#) && out.contains("this once"), "{out}");
+    }
+
     /// B341 — 도구가 사는 곳(시스템 폴더·홈의 점 폴더)은 돌릴 때만 봐준다. 쓰는 자리(인자·리다이렉트)에서는
     /// 사용자가 고칠 수 있으면 밖이다 — ~/.zshrc·~/.ssh·~/Library/LaunchAgents·/Applications·Homebrew
     #[test]
@@ -1842,25 +2275,25 @@ mod tests {
         let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
         let bash = |cmd: &str| {
             let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": "/w/app" });
-            repo_guard("/w/app", "/home/u", &allow, &sys, &fs, &p, false)
+            repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, false)
         };
-        for bad in [
-            "echo 'alias x=y' >> ~/.zshrc",
-            "echo k >> ~/.ssh/authorized_keys",
-            "tee -a ~/.zshrc < a",
-            "cp a.plist ~/Library/LaunchAgents/",
-            r"rm -rf ~/Library/Application\ Support/com.eqment.eqmux",
-            "rm -rf /Applications/Foo.app",
-            "touch /usr/local/bin/claude",
-            "rm -rf /opt/homebrew/Cellar/x",
-            "find ~/Library -name x -delete",
-            "git clone https://example.com/x ~/.oh-my-zsh",
-            "bash -c 'echo x >> ~/.zshrc'",
-            r#"python3 -c "open('/home/u/.zshrc','a')""#,
-            r#"osascript -e 'do shell script "rm ~/.zshrc"'"#,
+        // 셸 시작 파일 · SSH · 로그인 항목은 보호 목록(거부), 지우기는 거부, 그 밖의 쓰기는 묻기
+        for (cmd, want) in [
+            ("echo 'alias x=y' >> ~/.zshrc", "deny"),
+            ("echo k >> ~/.ssh/authorized_keys", "deny"),
+            ("tee -a ~/.zshrc < a", "deny"),
+            ("cp a.plist ~/Library/LaunchAgents/", "deny"),
+            (r"rm -rf ~/Library/Application\ Support/com.eqment.eqmux", "deny"),
+            ("rm -rf /Applications/Foo.app", "deny"),
+            ("touch /usr/local/bin/claude", "ask"),
+            ("rm -rf /opt/homebrew/Cellar/x", "deny"),
+            ("find ~/Library -name x -delete", "deny"),
+            ("git clone https://example.com/x ~/.oh-my-zsh", "ask"),
+            ("bash -c 'echo x >> ~/.zshrc'", "deny"),
+            (r#"python3 -c "open('/home/u/.zshrc','a')""#, "deny"),
+            (r#"osascript -e 'do shell script "rm ~/.zshrc"'"#, "deny"),
         ] {
-            let out = bash(bad).unwrap_or_else(|| panic!("{bad}가 통과했다"));
-            assert!(out.contains(r#""permissionDecision":"deny""#), "{out}");
+            assert_eq!(guard_kind(&bash(cmd)), want, "{cmd}");
         }
         for ok in [
             "source ~/.nvm/nvm.sh && nvm use 20 && npm test",
@@ -1889,7 +2322,7 @@ mod tests {
         let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
         let bash = |cmd: &str| {
             let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": "/w/app" });
-            repo_guard("/w/app", "/home/u", &allow, &sys, &fs, &p, false)
+            repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, false)
         };
         for ok in [
             "shasum -a 256 /w/other/b",
@@ -1907,7 +2340,7 @@ mod tests {
         ] {
             assert_eq!(bash(ok), None, "{ok}");
         }
-        for bad in [
+        for write in [
             "xattr -d com.apple.quarantine /w/other/b",
             "xattr -w k v /w/other/b",
             "xattr -cr /w/other",
@@ -1918,7 +2351,7 @@ mod tests {
             "codesign --force --sign - /w/other/x",
             "lipo -create a b -output /w/other/c",
         ] {
-            assert!(bash(bad).is_some(), "{bad}가 통과했다");
+            assert_eq!(guard_kind(&bash(write)), "ask", "{write}");
         }
     }
 
@@ -1932,7 +2365,7 @@ mod tests {
         let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
         let write = |root: &str, fs: &GuardFs, path: &str| {
             let p = serde_json::json!({ "tool_name": "Write", "tool_input": { "file_path": path }, "cwd": root });
-            repo_guard(root, "/home/u", &allow, &sys, fs, &p, false)
+            repo_guard(root, "/home/u", &allow, &sys, &guard_locked(), fs, &p, false)
         };
         assert_eq!(write("/w/app", &fs, "/tmp/claude-501/-w-app/sess/scratchpad/x.md"), None, "B333");
         // 가짜 실제 경로 — 앞부분을 바꿔 끼운다
@@ -1948,9 +2381,9 @@ mod tests {
         }
         assert_eq!(write("/tmp/r", &fs, "/private/tmp/r/src/a.ts"), None, "링크로 등록된 저장소");
         assert_eq!(write("/w/app", &fs, "/W/APP/src/a.ts"), None, "대소문자만 다른 경로");
-        assert!(write("/w/app", &fs, "/w/app/link/authorized_keys").is_some(), "저장소 안 링크가 밖을 가리킨다");
+        assert_eq!(guard_kind(&write("/w/app", &fs, "/w/app/link/authorized_keys")), "deny", "저장소 안 링크가 밖(~/.ssh)을 가리킨다");
         let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "echo k >> link/authorized_keys" }, "cwd": "/w/app" });
-        assert!(repo_guard("/w/app", "/home/u", &allow, &sys, &fs, &p, false).is_some());
+        assert_eq!(guard_kind(&repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, false)), "deny");
     }
 
     #[test]
