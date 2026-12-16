@@ -563,11 +563,6 @@ fn sanitize_pty_env(cmd: &mut CommandBuilder) {
     cmd.env_remove("GIT_TERMINAL_PROMPT");
 }
 
-/// 공용 PTY 스폰 — 셸·에이전트가 같은 배관(로그·스토어 스필·수명 관리)을 탄다.
-/// 반환값은 이 PTY의 세대(gen) — 같은 id 재기동 시 이전 스레드의 정리를 무효화한다 — 와 실제 라벨.
-/// label_from_spawn이면(셸 페인 — Windows는 B291) 라벨을 요청값이 아니라 실제로 뜬 후보의 파일 이름으로 정한다 (B114) —
-/// 'PowerShell 7'을 골랐는데 pwsh가 없어 zsh로 물러나도 라벨이 pwsh로 남던 자리다
-#[allow(clippy::too_many_arguments)]
 /// 명령 표식 → 스토어 (FR-C-26). 명령문은 비밀값을 가린 뒤 적는다 — `export TOKEN=…`도 명령이다
 fn send_cmd_mark(tx: &std::sync::mpsc::SyncSender<StoreMsg>, ws: &str, id: &str, m: store::CmdMark) {
     let msg = match m.mark {
@@ -583,6 +578,11 @@ fn send_cmd_mark(tx: &std::sync::mpsc::SyncSender<StoreMsg>, ws: &str, id: &str,
     let _ = tx.send(msg);
 }
 
+/// 공용 PTY 스폰 — 셸·에이전트가 같은 배관(로그·스토어 스필·수명 관리)을 탄다.
+/// 반환값은 이 PTY의 세대(gen) — 같은 id 재기동 시 이전 스레드의 정리를 무효화한다 — 와 실제 라벨.
+/// label_from_spawn이면(셸 페인 — Windows는 B291) 라벨을 요청값이 아니라 실제로 뜬 후보의 파일 이름으로 정한다 (B114) —
+/// 'PowerShell 7'을 골랐는데 pwsh가 없어 zsh로 물러나도 라벨이 pwsh로 남던 자리다
+#[allow(clippy::too_many_arguments)]
 fn spawn_pty_session(
     app: AppHandle,
     id: String,
