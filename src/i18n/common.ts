@@ -121,4 +121,8 @@ export const dict: Record<string, string> = {
   "사용자 요청으로 종료": "Stopped by user",
   "진단 기록 중…": "Recording diagnostics…",
   "진단에 기록했습니다 — ~/.eqmux/logs/diagnostics.log": "Recorded in diagnostics — ~/.eqmux/logs/diagnostics.log",
+  // 피드 더 읽기 (FR-G-43)
+  "더 보기": "Show more",
+  "이전 이벤트를 읽는 중…": "Loading earlier events…",
+  "최근 {n}건까지 보입니다 — 더 이전 기록은 로그 탭에서 검색하세요": "Showing the latest {n} — search the Logs tab for older records",
 };

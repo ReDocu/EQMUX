@@ -59,6 +59,8 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSError"] }
 objc2-web-kit = { version = "0.3", features = ["WKWebView", "block2"] }
 block2 = "0.6"
+# 알림 클릭 → 페인 (FR-G-33) — 알림 플러그인(notify-rust)이 macOS에서 이미 쓰는 그 크레이트. 플러그인은 클릭을 내주지 않는다
+mac-notification-sys = "0.6"
 
 # 릴리스 빌드 (최적화 B11) — exe 크기·속도. panic = "abort"는 넣지 않는다: 연결·리더 스레드의
 # panic이 그 스레드에서 끝나야 앱이 산다 (크래시 생존 경로)

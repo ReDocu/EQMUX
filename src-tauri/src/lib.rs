@@ -42,6 +42,7 @@ mod quit;
 mod recovery;
 mod roles;
 mod shared; // 통합 관리 폴더 (~/.eqmux/shared)
+mod shellint; // 셸 통합 OSC 133 (FR-C-26)
 pub(crate) mod secrets; // 비밀값 가리기 (§2, W6) — eqmux read(W3)가 쓴다
 pub(crate) mod store;
 mod team;
@@ -567,6 +568,21 @@ fn sanitize_pty_env(cmd: &mut CommandBuilder) {
 /// label_from_spawn이면(셸 페인 — Windows는 B291) 라벨을 요청값이 아니라 실제로 뜬 후보의 파일 이름으로 정한다 (B114) —
 /// 'PowerShell 7'을 골랐는데 pwsh가 없어 zsh로 물러나도 라벨이 pwsh로 남던 자리다
 #[allow(clippy::too_many_arguments)]
+/// 명령 표식 → 스토어 (FR-C-26). 명령문은 비밀값을 가린 뒤 적는다 — `export TOKEN=…`도 명령이다
+fn send_cmd_mark(tx: &std::sync::mpsc::SyncSender<StoreMsg>, ws: &str, id: &str, m: store::CmdMark) {
+    let msg = match m.mark {
+        shellint::ShellMark::Start(text) => StoreMsg::CommandStart {
+            ws: ws.into(),
+            id: id.into(),
+            text: text.map(|t| secrets::mask_secrets(&t)),
+            ts: m.ts,
+        },
+        shellint::ShellMark::End(exit) => StoreMsg::CommandEnd { ws: ws.into(), id: id.into(), exit, ts: m.ts },
+        shellint::ShellMark::Prompt => return,
+    };
+    let _ = tx.send(msg);
+}
+
 fn spawn_pty_session(
     app: AppHandle,
     id: String,
@@ -762,6 +778,7 @@ fn spawn_pty_session(
         // 바꾼 설정은 다음에 뜨는 세션부터 먹는다. 꺼져 있으면 조립기가 색 사본 자체를 만들지 않는다 (C9)
         let sgr_on = setting_bool(&app, "sgrStore", true);
         let mut assembler = LineAssembler::new(rows, cols, sgr_on);
+        let mut osc = shellint::OscScanner::default(); // 셸 통합 표식 (FR-C-26)
         let mut assembler_size = pack_size(rows, cols);
         let mut mark_size = true; // 로그에 크기 표식을 남길 차례 — 시작·리사이즈·로그를 새로 열 때
         let mut last_spilled = String::new();
@@ -808,7 +825,7 @@ fn spawn_pty_session(
                     if data.is_empty() {
                         continue; // 이번 읽기 전체가 잘린 글자의 앞부분 — 다음 읽기와 합친다
                     }
-                    assembler.push(&data, |line, styled| {
+                    let mut spill = |line: String, styled: Option<String>| {
                         // TUI 프레임 잔해·연속 중복은 스필하지 않는다 (재생 오염 방지)
                         if !persist || store::is_tui_noise(&line) || line == last_spilled {
                             return;
@@ -820,7 +837,19 @@ fn spawn_pty_session(
                             text: line,
                             styled,
                         });
-                    });
+                    };
+                    // 셸 통합 표식 (FR-C-26) — 표식 앞까지 화면에 그린 뒤 그 자리에 단다. 줄과 같은 길로 나가
+                    // 스토어가 범위(seq)를 정한다. 저장을 껐으면 명령도 적지 않는다 (명령문도 출력만큼 민감하다)
+                    let mut from = 0;
+                    for (end, m) in osc.feed(&data) {
+                        if !persist || m == shellint::ShellMark::Prompt {
+                            continue;
+                        }
+                        assembler.push_marked(&data[from..end], &mut spill, |m| send_cmd_mark(&store_tx, &ws, &id, m));
+                        from = end;
+                        assembler.mark(store::CmdMark { mark: m, ts: workspace::now_ms() });
+                    }
+                    assembler.push_marked(&data[from..], &mut spill, |m| send_cmd_mark(&store_tx, &ws, &id, m));
                     let _ = out_tx.send(data);
                 }
             }
@@ -851,7 +880,7 @@ fn spawn_pty_session(
         if let Some((f, _)) = log_file.as_mut() {
             let _ = writeln!(f, "\n=== session exit · {} · code {:?} · epoch {} ===", id, code, epoch_secs());
         }
-        assembler.finish(|line, styled| {
+        assembler.finish_marked(|line, styled| {
             // push와 같은 거름 — 끝 화면 한 장에는 입력 상자 틀·상태줄이 그대로 있다
             if !scrollback_persist() || store::is_tui_noise(&line) || line == last_spilled {
                 return;
@@ -863,6 +892,10 @@ fn spawn_pty_session(
                 text: line,
                 styled: if sgr_on { styled } else { None },
             });
+        }, |m| {
+            if scrollback_persist() {
+                send_cmd_mark(&store_tx, &ws, &id, m);
+            }
         });
         // 재개·재시작(kill_pty_for_restart)은 옛 PTY를 끝내고 기다리지 않고 같은 id로 새로 띄운다 (B287 · B288).
         // 그 뒤에 온 옛 종료를 새 세션의 종료로 내면 새 화면에 '프로세스 종료'가 찍히고(pty-exit에는 세대가 없다)
@@ -924,9 +957,10 @@ async fn pty_spawn(
         // 홈에서 연 페인(작업 폴더 없음)은 배정이 없다. shim이 claude에 경계 훅을 싣는다 (write_claude_shim)
         let repo = (Path::new(&dir) != home_dir()).then(|| agent::repo_root(&dir));
         let shim = app.path().app_data_dir().ok().map(|r| r.join("shim")).filter(|d| d.is_dir() && repo.is_some());
-        // 셸 시작 파일 (B343) — shim이 걸린 페인만. 로그인 셸의 path_helper가 shim을 뒤로 밀어도 되찾는다
+        // 셸 시작 파일 — 모든 zsh·bash 페인. shim은 저장소 페인(EQMUX_REPO)에서만 앞에 둔다(B343: 로그인 셸의
+        // path_helper가 밀어도 되찾는다). 셸 통합 표식(OSC 133, FR-C-26)은 어느 페인에서나 낸다
         #[cfg(not(windows))]
-        let init = shim.as_ref().and_then(|s| s.parent().map(|r| r.join("shell")));
+        let init = app.path().app_data_dir().ok().map(|r| r.join("shell")).filter(|d| d.is_dir());
         let builders = shell_candidates(shell)
             .into_iter()
             .map(|c| {
@@ -1163,6 +1197,18 @@ struct EventRow {
 /// 이벤트 피드 조회 (FR-G-40·41·43) — 원천은 event 테이블, G는 별도 저장을 하지 않는다.
 /// 스코프: session 지정 시 세션 / 미지정 시 워크스페이스. 전역은 프런트가 워크스페이스별로
 /// 모아 병합한다 (DB가 워크스페이스 단위라서). 페이징은 before_id 커서.
+/// 명령 기록 (FR-C-26) — 셸 통합(OSC 133) 표식이 있던 세션만 쌓인다. 최신순 · before_id 커서
+#[tauri::command(async)]
+fn commands_query(
+    store_state: State<StoreState>,
+    workspace: String,
+    session: String,
+    before_id: Option<i64>,
+    limit: u32,
+) -> Result<Vec<store::CommandRow>, String> {
+    store::commands(&store_state.0.root(), &workspace, &session, before_id, limit).map_err(|e| e.to_string())
+}
+
 #[tauri::command(async)]
 fn events_query(
     store_state: State<StoreState>,
@@ -3082,9 +3128,20 @@ fn write_shell_init(root: &Path) {
                 typeset -g _eqmux_shim=${_eqmux_zd:h:h}/shim\n\
                 if [[ $EQMUX_USER_ZDOTDIR == \"$HOME\" ]]; then unset ZDOTDIR; else export ZDOTDIR=\"$EQMUX_USER_ZDOTDIR\"; fi\n\
                 unset EQMUX_USER_ZDOTDIR _eqmux_zd\n\
-                _eqmux_shim_first() {\n  emulate -L zsh\n  [[ $PATH == \"$_eqmux_shim\" || $PATH == \"$_eqmux_shim\":* || ! -d $_eqmux_shim ]] && return 0\n  \
+                _eqmux_shim_first() {\n  emulate -L zsh\n  [[ -z $EQMUX_REPO || $PATH == \"$_eqmux_shim\" || $PATH == \"$_eqmux_shim\":* || ! -d $_eqmux_shim ]] && return 0\n  \
                 path=(\"$_eqmux_shim\" \"${(@)path:#${(b)_eqmux_shim}}\")\n}\n\
                 typeset -ga precmd_functions\nprecmd_functions+=(_eqmux_shim_first)\n_eqmux_shim_first\n";
+    // 셸 통합 (FR-C-26) — 앞 명령의 $?를 다른 훅보다 먼저 읽어야 해서 precmd 맨 앞에 둔다
+    let osc = "# 셸 통합 (OSC 133) — 명령 경계를 앱에 알린다. 앱은 명령문 · 종료 코드 · 시각을 세션 기록에 남긴다\n\
+                typeset -g _eqmux_osc_ran=\n\
+                _eqmux_osc_precmd() {\n  local ret=$?\n  \
+                [[ -n $_eqmux_osc_ran ]] && builtin printf '\\e]133;D;%s\\a' $ret\n  \
+                _eqmux_osc_ran=\n  builtin printf '\\e]133;A\\a'\n  return $ret\n}\n\
+                _eqmux_osc_preexec() {\n  emulate -L zsh -o extendedglob -o nomultibyte\n  local LC_ALL=C\n  _eqmux_osc_ran=1\n  \
+                builtin printf '\\e]133;C;cmdline_url=%s\\a' \"${1//(#b)([^A-Za-z0-9._~\\/ +=:,@-])/%${(l:2::0:)$(( [##16] #match ))}}\"\n}\n\
+                typeset -ga preexec_functions\n\
+                precmd_functions=(_eqmux_osc_precmd ${precmd_functions:#_eqmux_osc_precmd})\n\
+                preexec_functions+=(_eqmux_osc_preexec)\n";
     let zsh = root.join("shell").join("zsh");
     let _ = std::fs::create_dir_all(&zsh);
     for (name, body) in [
@@ -3092,7 +3149,7 @@ fn write_shell_init(root: &Path) {
         (".zprofile", format!("{HEAD}{}", user(".zprofile"))),
         (".zshrc", format!("{HEAD}{hist}{}[[ -o login ]] || builtin source \"$_eqmux_zd/eqmux-done.zsh\"\n", user(".zshrc"))),
         (".zlogin", format!("{HEAD}{}builtin source \"$_eqmux_zd/eqmux-done.zsh\"\n", user(".zlogin"))),
-        ("eqmux-done.zsh", format!("{HEAD}{done}")),
+        ("eqmux-done.zsh", format!("{HEAD}{done}{osc}")),
     ] {
         let _ = std::fs::write(zsh.join(name), body);
     }
@@ -3107,7 +3164,7 @@ fn write_shell_init(root: &Path) {
          [ -r /etc/profile ] && . /etc/profile\n\
          for _eqmux_f in ~/.bash_profile ~/.bash_login ~/.profile; do\n  \
          if [ -r \"$_eqmux_f\" ]; then . \"$_eqmux_f\"; break; fi\ndone\nunset _eqmux_f\n\
-         _eqmux_shim_first() {\n  [ -n \"$_eqmux_shim\" ] || return 0\n  \
+         _eqmux_shim_first() {\n  [ -n \"$_eqmux_shim\" ] && [ -n \"$EQMUX_REPO\" ] || return 0\n  \
          case \"$PATH\" in \"$_eqmux_shim\"|\"$_eqmux_shim\":*) return 0 ;; esac\n  \
          local p=\":$PATH:\"\n  p=${p//\":$_eqmux_shim:\"/:}\n  p=${p#:}\n  p=${p%:}\n  \
          PATH=\"$_eqmux_shim${p:+:$p}\"\n}\n\
@@ -3458,6 +3515,7 @@ pub fn run() {
             store_usage_real,
             store_purge_scrollback,
             events_query,
+            commands_query,
             msg_list,
             msg_send,
             msg_mark_read,
@@ -3844,6 +3902,56 @@ mod tests {
             let cmd = std::fs::read_to_string(root.join("shim").join("claude.cmd")).unwrap();
             assert!(cmd.contains(r"%~dp0..\guard-settings.json") && !cmd.contains(&root_s), "{cmd}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// FR-C-26 — 실제 zsh가 시작 파일을 읽고 명령마다 OSC 133 C(명령문) · D(종료 코드)를 낸다.
+    /// 사용자 설정이 끼지 않게 빈 HOME으로 띄운다. zsh가 없으면 건너뛴다
+    #[cfg(unix)]
+    #[test]
+    fn zsh_pane_reports_command_marks() {
+        use super::{shellint, write_shell_init};
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        use std::io::{Read, Write};
+        use std::path::Path;
+        if !Path::new("/bin/zsh").exists() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("eqmux-osc-{}", workspace::now_ms()));
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        write_shell_init(&root);
+        let (args, envs) = shell_launch("/bin/zsh", Some(&root.join("shell")), None);
+        let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 120, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let mut b = CommandBuilder::new("/bin/zsh");
+        b.args(&args);
+        for (k, v) in envs {
+            b.env(k, v);
+        }
+        b.env("HOME", &home);
+        b.env("LANG", "en_US.UTF-8");
+        b.cwd(&home);
+        let mut child = pair.slave.spawn_command(b).unwrap();
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = reader.read_to_end(&mut all);
+            let _ = tx.send(all);
+        });
+        let mut w = pair.master.take_writer().unwrap();
+        w.write_all("echo \"a;b 한\"\rfalse\rexit\r".as_bytes()).unwrap();
+        let out = rx.recv_timeout(std::time::Duration::from_secs(20));
+        let _ = child.kill();
+        let out = String::from_utf8_lossy(&out.expect("zsh가 20초 안에 끝나지 않았다")).into_owned();
+        let marks: Vec<_> = shellint::OscScanner::default().feed(&out).into_iter().map(|(_, m)| m).filter(|m| *m != shellint::ShellMark::Prompt).collect();
+        use shellint::ShellMark::{End, Start};
+        assert_eq!(
+            marks,
+            vec![Start(Some("echo \"a;b 한\"".into())), End(Some(0)), Start(Some("false".into())), End(Some(1)), Start(Some("exit".into()))],
+            "{out:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

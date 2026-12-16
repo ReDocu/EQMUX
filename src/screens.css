@@ -5803,6 +5803,24 @@ button.eq-chip-tx,
   max-height: 60vh;
   overflow-y: auto;
 }
+/* 명령 기록 (FR-C-26) — 결과 · 명령문 · 걸린 시간 한 줄 */
+.cmd-row {
+  display: grid;
+  grid-template-columns: 3.5em minmax(0, 1fr) auto;
+  gap: 8px;
+  font-size: 11px;
+  line-height: 1.7;
+}
+.cmd-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.feed-more {
+  padding: 6px;
+  font-size: 11px;
+  text-align: center;
+}
 
 /* 0.5 W2: 역할 라이브러리 (dwiBK) — 직무 · 페르소나 · 편집 3열 */
 .rl-body {

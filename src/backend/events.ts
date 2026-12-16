@@ -111,13 +111,34 @@ export async function queryEvents(
   return dropExitTwins(rows).map((r) => toFeed(wsId, r));
 }
 
-/** 전역 스코프 — 등록된 워크스페이스의 DB를 각각 읽어 시간순 병합 (FR-G-41) */
-export async function queryGlobalEvents(limit = 60): Promise<FeedEvent[]> {
+/** 다음 쪽의 커서 (FR-G-43) — 워크스페이스마다 이미 보인 가장 오래된 id. 보인 것이 없는 워크스페이스는 처음부터 읽는다:
+ *  첫 쪽도 모든 워크스페이스를 같은 한도로 읽었으므로, 거기 하나도 못 든 것은 전부 보인 것보다 오래되었다 */
+export function olderCursor(shown: FeedEvent[]): Map<string, number> {
+  const c = new Map<string, number>();
+  for (const e of shown) c.set(e.workspaceId, Math.min(c.get(e.workspaceId) ?? Infinity, e.id));
+  return c;
+}
+
+/** 새것부터 · 같은 행(워크스페이스 + id)은 한 번 — 피드 쪽들을 합친다 */
+export function mergeFeed(...pages: FeedEvent[][]): FeedEvent[] {
+  const seen = new Set<string>();
+  return pages
+    .flat()
+    .filter((e) => {
+      const k = `${e.workspaceId}\n${e.id}`;
+      return !seen.has(k) && !!seen.add(k);
+    })
+    .sort((a, b) => b.ts - a.ts || b.id - a.id);
+}
+
+/** 전역 스코프 — 등록된 워크스페이스의 DB를 각각 읽어 시간순 병합 (FR-G-41).
+ *  shown을 주면 그보다 오래된 다음 쪽이다 (FR-G-43 — 워크스페이스별 before_id 커서) */
+export async function queryGlobalEvents(limit = 60, shown?: FeedEvent[]): Promise<FeedEvent[]> {
   if (!isTauri()) return [];
   const wss = backend.listWorkspaces();
-  const all = await Promise.all(wss.map((w) => queryEvents(w.id, { limit })));
-  return all
-    .flat()
-    .sort((a, b) => b.ts - a.ts)
-    .slice(0, limit);
+  const cursor = shown ? olderCursor(shown) : undefined;
+  const all = await Promise.all(wss.map((w) => queryEvents(w.id, { limit, beforeId: cursor?.get(w.id) })));
+  // 짝 빼기(dropExitTwins)로 쪽 끝이 어긋나도 보인 것보다 새것은 다시 싣지 않는다
+  const oldest = shown?.length ? Math.min(...shown.map((e) => e.ts)) : Infinity;
+  return mergeFeed(all.flat().filter((e) => e.ts <= oldest)).slice(0, limit);
 }

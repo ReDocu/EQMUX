@@ -3,6 +3,8 @@
 import { createEffect, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
 import { canStartFresh, restartAgent, resumeAgent, startFresh } from "../backend/agent";
 import { queryEvents } from "../backend/events";
+import { fmtDuration, queryCommands } from "../backend/commands";
+import type { CommandRecord } from "../backend/commands";
 import type { FeedEvent } from "../backend/events";
 import { autoAssignDefault } from "../backend/missions";
 import { backend, onEventLog } from "../backend/mock";
@@ -13,7 +15,7 @@ import { sessionTermSize } from "../components/TerminalPane";
 import { settings, toggleMuted } from "../backend/settings";
 import { t, tErr, tf } from "../i18n";
 import { jumpToSession, ptyShells } from "../state";
-import { Eyebrow, FieldHint, Identity, KV, StatusLabel, StopConfirm } from "../components/ui";
+import { degradedText, Eyebrow, FieldHint, Identity, KV, StatusLabel, StopConfirm } from "../components/ui";
 import { SubagentList } from "../components/SubagentList"; // §4 서브에이전트 목록 (W3)
 import type { AgentCliId, Permissions, Session } from "../types";
 import { AGENT_CLI_LABEL, agentAttached, agentFlagsToString, cleanTitle, cliOf, effectiveTitle, engineSwitched, paneNo, runCliOf, SESSION_NAME_MAX, sessionName, statusText, TITLE_MAX, translatePermissions } from "../types";
@@ -45,6 +47,11 @@ export function SessionDetailPanel(props: { session: Session; onClose?: () => vo
       unsub();
     });
   });
+  // 명령 기록 (FR-C-26) — 영속성 칸을 열 때와 세션이 바뀔 때 읽는다. 명령은 이벤트 로그 신호를 내지 않는다
+  const [cmds, setCmds] = createSignal<CommandRecord[]>([]);
+  const loadCmds = () => void queryCommands(s().workspaceId, s().id, 8).then(setCmds);
+  createEffect(on(() => `${s().workspaceId}:${s().id}`, () => isTauri() && loadCmds()));
+
   // 스크롤백 줄 수는 실측에서 읽는다 (B62) — Session.scrollbackLines는 목 시드 전용이라
   // 실행 모드에서는 항상 0이다. 열 때 한 번 재고 세션이 바뀌면 다시 잰다.
   const [realLines, setRealLines] = createSignal<number | undefined>(undefined);
@@ -287,7 +294,7 @@ export function SessionDetailPanel(props: { session: Session; onClose?: () => vo
           <Show when={s().stateReason}>{(r) => <KV k={t("판정 근거")} v={reasonText(r())} vClass="mono" />}</Show>
           {/* 낮은 신뢰 (FR-G-27) — 정확한 척하지 않는다 */}
           <Show when={s().degraded}>
-            <KV k={t("관측")} v={t("저하 — 레지스트리 접근 불가 · 훅 + 프로세스 생존으로 유지")} vClass="st-waiting" />
+            <KV k={t("관측")} v={degradedText(s())} vClass="st-waiting" />
           </Show>
           <KV k={t("임무")} v={mission()?.name ?? t("미배정")} />
           <KV k={t("역할")} v={`${persona()?.name ?? "—"} · ${jobName(job())}`} />
@@ -578,7 +585,7 @@ export function SessionDetailPanel(props: { session: Session; onClose?: () => vo
         </div>
       </details>
 
-      <details class="acc">
+      <details class="acc" onToggle={(e) => isTauri() && e.currentTarget.open && loadCmds()}>
         <summary>{t("영속성")}</summary>
         <div class="card inset" style={{ padding: "4px 10px" }}>
           <KV k={t("스크롤백")} v={`${((realLines() ?? s().scrollbackLines) / 1000).toFixed(1)}K lines`} />
@@ -611,6 +618,26 @@ export function SessionDetailPanel(props: { session: Session; onClose?: () => vo
             </Show>
           </Show>
         </div>
+        <Show when={isTauri() && cmds().length > 0}>
+          <div style={{ "margin-top": "8px" }}>
+            <Eyebrow>{t("최근 명령")}</Eyebrow>
+            <div class="card inset" style={{ padding: "6px 10px" }}>
+              <For each={cmds()}>
+                {(c) => (
+                  <div class="mono cmd-row" title={c.text ?? ""}>
+                    <span class={c.exitCode ? "st-dead" : "muted"}>
+                      {c.endedAt == null ? "…" : c.exitCode == null ? "?" : c.exitCode === 0 ? "✓" : `✗ ${c.exitCode}`}
+                    </span>
+                    <span class="cmd-text">{c.text ?? t("(명령문 없음)")}</span>
+                    <span class="muted">
+                      {c.startedAt != null && c.endedAt != null ? fmtDuration(c.endedAt - c.startedAt) : ""}
+                    </span>
+                  </div>
+                )}
+              </For>
+            </div>
+          </div>
+        </Show>
         <Show when={isTauri() && feed().length > 0}>
           <div style={{ "margin-top": "8px" }}>
             <Eyebrow>{t("세션 이벤트")}</Eyebrow>

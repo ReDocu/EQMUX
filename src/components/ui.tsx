@@ -6,8 +6,17 @@ import { pushLayer } from "../state";
 import { segKeyIndex } from "./keynav";
 import { reasonText } from "../labels";
 import { Icon } from "./icons";
+import type { FeedPager } from "../backend/feedPager";
 import type { AgentCliId, AgentStatus, Session } from "../types";
 import { AGENT_CLI_LABEL, agentAttached, fmtSince, nameBesideNo, slotBesideNo, slotNo, statusText } from "../types";
+
+/** 낮은 신뢰의 이유 (FR-D-62·63 · FR-G-27) — 버전 범위 밖이 레지스트리 저하보다 먼저다(사람이 고칠 수 있는 쪽) */
+export function degradedText(s: Session): string {
+  const g = s.versionGap;
+  if (g?.kind === "low") return tf("엔진 버전 {found} — 확인한 하한 {bound}보다 낮아 일부 상태가 덜 정확할 수 있습니다", { ...g });
+  if (g) return tf("엔진 버전 {found} — 확인한 메이저({bound}.x)보다 새 버전이라 상태가 덜 정확할 수 있습니다", { ...g });
+  return t("저하 — 레지스트리 접근 불가 · 훅 + 프로세스 생존으로 유지");
+}
 
 export function statusClass(st: AgentStatus): string {
   return `st-${st}`;
@@ -26,7 +35,11 @@ export function StatusLabel(props: { session: Session; hideExit?: boolean /* 본
         {" "}
         <span
           class="badge"
-          title={t("관측 저하 — 세션 레지스트리 접근 불가. 상태는 훅 + 프로세스 생존으로만 유지됩니다")}
+          title={
+            s().versionGap
+              ? degradedText(s())
+              : t("관측 저하 — 세션 레지스트리 접근 불가. 상태는 훅 + 프로세스 생존으로만 유지됩니다")
+          }
         >
           {t("낮은 신뢰")}
         </span>
@@ -489,5 +502,34 @@ export function StopConfirm(props: {
       onConfirm={props.onConfirm}
       onCancel={props.onCancel}
     />
+  );
+}
+
+/** 목록 끝의 더 읽기 표식 (FR-G-43) — 보이면 다음 쪽을 읽는다. 읽고 나서도 보이면(목록이 짧다) 또 읽는다.
+ *  IntersectionObserver는 바뀔 때만 알리므로 보이는지를 들고 있다가 읽기가 끝날 때 다시 본다 */
+export function FeedMore(props: { pager: FeedPager }) {
+  let el!: HTMLDivElement;
+  const [visible, setVisible] = createSignal(false);
+  onMount(() => {
+    const io = new IntersectionObserver((es) => setVisible(es.some((e) => e.isIntersecting)));
+    io.observe(el);
+    onCleanup(() => io.disconnect());
+  });
+  createEffect(() => {
+    const p = props.pager;
+    if (visible() && !p.loading() && !p.done() && !p.capped()) void p.more();
+  });
+  return (
+    <div ref={el} class="muted feed-more">
+      <Show when={props.pager.loading()}>{t("이전 이벤트를 읽는 중…")}</Show>
+      <Show when={!props.pager.loading() && props.pager.capped()}>
+        {tf("최근 {n}건까지 보입니다 — 더 이전 기록은 로그 탭에서 검색하세요", { n: props.pager.items().length })}
+      </Show>
+      <Show when={!props.pager.loading() && !props.pager.capped() && !props.pager.done()}>
+        <button class="btn ghost" onClick={() => void props.pager.more()}>
+          {t("더 보기")}
+        </button>
+      </Show>
+    </div>
   );
 }

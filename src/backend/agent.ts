@@ -9,7 +9,7 @@ import { saveRoleFile } from "./roles";
 import { settings } from "./settings";
 import { beepWaiting } from "./sound";
 import { noteCost } from "./budget";
-import type { AgentCliId, AgentStatus, PendingTool, Permissions, RateLimit, Session, StateReason } from "../types";
+import type { AgentCliId, AgentStatus, PendingTool, Permissions, RateLimit, Session, StateReason, VersionGap } from "../types";
 import { agentFlagsToString, cliOf, engineSwitched, runCliOf, sessionName, translatePermissions } from "../types";
 
 export interface AgentStateEvt {
@@ -32,6 +32,7 @@ export interface AgentStateEvt {
   contextPct?: number; // 컨텍스트 사용률 0–100 (0.6 토큰 #5 · W2) — 첫 응답 전에는 없다
   rateLimit?: RateLimit; // 요금제 한도 (0.6 F1 · W2) — API 키 사용자는 없다
   reason?: StateReason; // 상태 판정 근거 (0.6 §4 · W2)
+  versionGap?: VersionGap; // 엔진 버전이 검증 범위 밖 (FR-D-62) — 있으면 degraded도 참
 }
 
 const STATUSES: AgentStatus[] = ["starting", "busy", "waiting", "shell", "idle", "dead"];
@@ -101,6 +102,7 @@ function applyEvt(p: AgentStateEvt, fromSnapshot = false): void {
     version: p.version ?? undefined,
     exitCode: p.exitCode ?? undefined,
     degraded: p.degraded,
+    versionGap: p.versionGap,
     sinceMs: p.sinceMs ?? undefined,
     // 스냅숏은 전이가 아니다 — 지난 완료를 웹뷰 재시작 때 다시 켜지 않는다
     completed: !fromSnapshot && !!p.completed,

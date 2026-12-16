@@ -131,6 +131,7 @@ export interface Session {
   resumable: boolean;
   resumeReason?: string; // "대화 기록과 작업 폴더가 맞습니다" | "대화 기록 없음" 등 (i18n 키)
   degraded: boolean;
+  versionGap?: VersionGap; // 엔진 버전이 검증 범위 밖 (FR-D-62) — 있으면 degraded의 이유다
   exitCode?: number;
   missionId?: string;
   /** 슬롯 단위 권한 오버라이드 (FR-E-34, M31) — 직무 기본값을 이 세션에서만 덮어쓴다.
@@ -202,6 +203,13 @@ export interface RateLimit {
 /** 한도를 다 썼다 — 넣어도 거절당하므로 메시지를 쌓아 둔다 (F1 전달 보류). 재설정 뒤 상태 이벤트(idle)에 흘러간다 */
 export const limitHit = (s: { rateLimit?: RateLimit } | undefined): boolean => (s?.rateLimit?.usedPct ?? 0) >= 100;
 
+/** 엔진 버전이 검증 범위 밖 (FR-D-62) — kind "low": bound보다 낮다 · "major": 실측한 메이저(bound)보다 새 메이저 */
+export interface VersionGap {
+  found: string;
+  kind: "low" | "major";
+  bound: string;
+}
+
 export interface PendingTool {
   tool: string;
   input: string;
@@ -226,6 +234,7 @@ export interface AgentStateApply {
   version?: string;
   exitCode?: number;
   degraded?: boolean; // 관측 저하 (FR-D-62·63) — 낮은 신뢰 표시 (FR-G-27)
+  versionGap?: VersionGap; // 엔진 버전이 검증 범위 밖 (FR-D-62)
   sinceMs?: number; // 이 상태로 들어간 시각 epoch ms (B19) — 없으면 수신 시각을 쓴다
   completed?: boolean; // 턴 완료 (0.5 C1) — 30초 넘은 busy가 Stop으로 idle이 됐다
 }

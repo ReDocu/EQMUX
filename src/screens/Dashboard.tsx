@@ -2,15 +2,15 @@
 // 관측과 이동이 중심이다. 0.6부터 승인함이 도구 승인 한 건씩 [허용]·[거부]를 받는다(§13-4) — 일괄 액션은 없다.
 // UI 리파인 §03: 통계 타일 4개 → 제목 옆 요약 한 줄 · 빈 슬롯 병합 · 닫힌 워크스페이스 한 줄 강등 ·
 // 세션 셀 우클릭 메뉴 (§06 — 셀에는 상태만 남고 액션은 메뉴로).
-import { createMemo, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
-import { feedTime, queryGlobalEvents } from "../backend/events";
-import type { FeedEvent } from "../backend/events";
-import { backend, MAX_OPEN_WORKSPACES, onEventLog } from "../backend/mock";
+import { createMemo, createSignal, For, Index, Show } from "solid-js";
+import { feedTime } from "../backend/events";
+import { createGlobalFeed } from "../backend/feedPager";
+import { backend, MAX_OPEN_WORKSPACES } from "../backend/mock";
 import { isTauri, killPty, revealPath } from "../backend/pty";
 import { maxSlots, settings } from "../backend/settings";
 import { t, tErr, tf } from "../i18n";
 import { focusSession, jumpToSession, openPanel, setLastWorkspaceId, setOverlay, setView, tick, view } from "../state";
-import { Chip, ContextMenu, Identity, notify, PaneNoText, StopConfirm } from "../components/ui";
+import { Chip, ContextMenu, FeedMore, Identity, notify, PaneNoText, StopConfirm } from "../components/ui";
 import type { ChipTone } from "../components/ui";
 import { approvalExpired, approvalRespond, canRespondInline, canStartFresh, resumeAgent, startFresh } from "../backend/agent";
 import { attentionRank, fmtAgo, inboxWaiting, urgentSenders } from "../backend/attention";
@@ -52,24 +52,11 @@ export function Dashboard() {
     return backend.listMissions();
   };
 
-  // 이벤트 피드 실연결 — 원천은 event 테이블. 이벤트 로그가 바뀐 때만 다시 조회한다 (D5). 폴링 없음.
-  const [realFeed, setRealFeed] = createSignal<FeedEvent[]>([]);
-  onMount(() => {
-    if (!isTauri()) return;
-    const load = () => void queryGlobalEvents(60).then(setRealFeed);
-    load();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const unsub = onEventLog(() => {
-      clearTimeout(timer);
-      timer = setTimeout(load, 500);
-    });
-    onCleanup(() => {
-      clearTimeout(timer);
-      unsub();
-    });
-  });
+  // 이벤트 피드 실연결 — 원천은 event 테이블. 이벤트 로그가 바뀐 때만 첫 쪽을 다시 조회한다 (D5). 폴링 없음.
+  // 아래로 내리면 60건씩 더 읽는다 (FR-G-43 — 워크스페이스별 커서, 상한 FEED_CAP)
+  const feed = createGlobalFeed(60);
   const events = () =>
-    isTauri() ? realFeed() : backend.listEvents().map((e) => ({ ...e, sessionId: e.sessionId }));
+    isTauri() ? feed.items() : backend.listEvents().map((e) => ({ ...e, sessionId: e.sessionId }));
 
   // 지표·기다리는 목록·모두 확인은 열린 워크스페이스만 센다 (B86) — 지표만 닫힌 것까지 세면
   // '행동 필요 2'인데 바로 옆 목록은 1건이었다. 닫힌 워크스페이스는 자기 카드 칩이 말한다
@@ -635,6 +622,9 @@ export function Dashboard() {
               <div class="muted" style={{ "font-size": "11px", padding: "6px" }}>
                 {t("아직 이벤트가 없습니다")}
               </div>
+            </Show>
+            <Show when={isTauri() && events().length > 0}>
+              <FeedMore pager={feed} />
             </Show>
           </div>
         </div>

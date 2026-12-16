@@ -27,6 +27,10 @@ pub enum StoreMsg {
     Touch { ws: String, session: String, path: String, tool: String, ts: i64 },
     /// 비용 증분 (§13-6, W2) — 양수만 온다. mission None = 임무 밖
     Cost { ws: String, session: String, mission: Option<String>, ts: i64, usd: f64 },
+    /// 명령 시작 (FR-C-26 · OSC 133 C) — 바로 다음에 오는 Line들이 이 명령의 것이다. ts는 셸이 알린 때
+    CommandStart { ws: String, id: String, text: Option<String>, ts: i64 },
+    /// 명령 끝 (OSC 133 D) — 이 앞까지 온 Line이 그 명령의 출력이다
+    CommandEnd { ws: String, id: String, exit: Option<i32>, ts: i64 },
     /// 종료 flush (FR-C-62②) — 대기 배치를 즉시 커밋하고 ack를 보낸다
     Flush(Sender<()>),
 }
@@ -136,6 +140,8 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX IF NOT EXISTS cost_ts ON cost(ts);",
     // 5 — escalate 심각도 (§4 `eqmux send --type escalate --severity high`, W3). "high"만 적고 normal은 NULL
     "ALTER TABLE message ADD COLUMN severity TEXT;",
+    // 6 — 명령 기록 조회 (FR-C-26 · 셸 통합). 세션별 최신순
+    "CREATE INDEX IF NOT EXISTS command_session ON command(session_id, id);",
 ];
 
 /// 버전을 하나씩 올린다 — 단계마다 트랜잭션이라 중간에 실패해도 그 앞 버전에 멈춘다.
@@ -349,6 +355,7 @@ fn maintain(conn: &Connection) {
     let _ = conn.execute("DELETE FROM event WHERE ts < ?1", params![cutoff]);
     let _ = conn.execute("DELETE FROM file_touch WHERE ts < ?1", params![cutoff]);
     let _ = conn.execute("DELETE FROM cost WHERE ts < ?1", params![cutoff]);
+    let _ = conn.execute("DELETE FROM command WHERE started_at < ?1", params![cutoff]); // FR-C-26 — 스크롤백과 같은 30일
     // 세션당 상한도 열 때 한 번 적용한다 — 상한을 낮춘 뒤 처음 여는 DB에는 옛 상한으로 쌓인
     // 줄이 남아 있고, 그 세션이 다시 살아나지 않으면 적재 경로의 정리는 영영 돌지 않는다.
     // 검색이 최신 SCROLLBACK_CAP_PER_SESSION줄만 보게 하려면 여는 김에 여기서 끊어 준다.
@@ -589,6 +596,18 @@ struct SessionCursor {
     seq: i64,
     lines_since_cap: i64,
     bytes: i64,
+    /// 끝(D)을 아직 못 받은 명령 행 id (FR-C-26)
+    open_cmd: Option<i64>,
+}
+
+/// 세션 커서 — 처음 보면 DB의 마지막 seq에서 잇는다 (재시작해도 seq가 겹치지 않게)
+fn cursor_of<'a>(cursors: &'a mut HashMap<String, SessionCursor>, tx: &Connection, id: &str) -> &'a mut SessionCursor {
+    cursors.entry(id.to_string()).or_insert_with(|| {
+        let max: i64 = tx
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM scrollback WHERE session_id = ?1", params![id], |r| r.get(0))
+            .unwrap_or(0);
+        SessionCursor { seq: max, lines_since_cap: 0, bytes: 0, open_cmd: None }
+    })
 }
 
 fn run(root: PathBuf, rx: Receiver<StoreMsg>) {
@@ -652,7 +671,9 @@ fn ws_of(msg: &StoreMsg) -> &str {
         | StoreMsg::ForgetAgentSession { ws, .. }
         | StoreMsg::Recap { ws, .. }
         | StoreMsg::Touch { ws, .. }
-        | StoreMsg::Cost { ws, .. } => ws,
+        | StoreMsg::Cost { ws, .. }
+        | StoreMsg::CommandStart { ws, .. }
+        | StoreMsg::CommandEnd { ws, .. } => ws,
         StoreMsg::Flush(_) => "default", // 도달 불가 — run 루프가 pending에 넣지 않는다
     }
 }
@@ -729,17 +750,27 @@ fn flush(
                     );
                     cursors.remove(id); // 끝난 세션의 커서 잔류 방지 — 재시작 시 MAX(seq)로 다시 만든다
                 }
+                StoreMsg::CommandStart { id, text, ts, .. } => {
+                    // 범위의 앞은 명령을 친 줄이다 — 표식은 그 다음 행에 달려 오므로 방금 적은 줄이 그 줄이다
+                    let cur = cursor_of(cursors, &tx, id);
+                    let from = cur.seq.max(1);
+                    let added = tx.execute(
+                        "INSERT INTO command (session_id, text, started_at, seq_from) VALUES (?1, ?2, ?3, ?4)",
+                        params![id, text, ts, from],
+                    );
+                    cur.open_cmd = added.ok().map(|_| tx.last_insert_rowid());
+                }
+                StoreMsg::CommandEnd { id, exit, ts, .. } => {
+                    let cur = cursor_of(cursors, &tx, id);
+                    if let Some(cmd) = cur.open_cmd.take() {
+                        let _ = tx.execute(
+                            "UPDATE command SET ended_at = ?2, exit_code = ?3, seq_to = MAX(?4, seq_from) WHERE id = ?1",
+                            params![cmd, ts, exit, cur.seq],
+                        );
+                    }
+                }
                 StoreMsg::Line { id, text, styled, .. } => {
-                    let cur = cursors.entry(id.clone()).or_insert_with(|| {
-                        let max: i64 = tx
-                            .query_row(
-                                "SELECT COALESCE(MAX(seq), 0) FROM scrollback WHERE session_id = ?1",
-                                params![id],
-                                |r| r.get(0),
-                            )
-                            .unwrap_or(0);
-                        SessionCursor { seq: max, lines_since_cap: 0, bytes: 0 }
-                    });
+                    let cur = cursor_of(cursors, &tx, id);
                     cur.seq += 1;
                     cur.lines_since_cap += 1;
                     cur.bytes += text.len() as i64;
@@ -816,6 +847,47 @@ fn flush(
     if dropped > 0 {
         crate::diag::write(&format!("store: 쓰기 실패가 이어져 대기 중인 출력 {dropped}줄을 버림 (상한 {PENDING_MAX})"));
     }
+}
+
+// ── 명령 기록 (FR-C-26) ──
+
+#[derive(serde::Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandRow {
+    pub id: i64,
+    pub text: Option<String>,
+    pub started_at: Option<i64>,
+    /// 없으면 아직 도는 중이거나 끝 표식 없이 세션이 끝났다
+    pub ended_at: Option<i64>,
+    pub exit_code: Option<i64>,
+    /// 스크롤백 범위 (seq, 포함) — 명령을 친 줄부터 마지막 출력 줄까지
+    pub seq_from: Option<i64>,
+    pub seq_to: Option<i64>,
+}
+
+/// 한 세션의 명령 기록, 최신순 — before_id 커서 페이징. DB가 없으면 빈 목록
+pub fn commands(root: &Path, ws: &str, session: &str, before_id: Option<i64>, limit: u32) -> rusqlite::Result<Vec<CommandRow>> {
+    let path = db_path(root, ws);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, text, started_at, ended_at, exit_code, seq_from, seq_to FROM command
+         WHERE session_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![session, before_id.unwrap_or(i64::MAX), limit.min(500)], |r| {
+        Ok(CommandRow {
+            id: r.get(0)?,
+            text: r.get(1)?,
+            started_at: r.get(2)?,
+            ended_at: r.get(3)?,
+            exit_code: r.get(4)?,
+            seq_from: r.get(5)?,
+            seq_to: r.get(6)?,
+        })
+    })?;
+    rows.collect()
 }
 
 // ── 스크롤백 검색·디스크 페이징 (FR-C-13·14·16) ──
@@ -1058,11 +1130,24 @@ struct Spill {
     line_plain: usize,
     /// 앞 행의 표시 폭 — 2칸 글자가 끝 1칸에 안 들어가 넘어간 행은 vt100이 wrapped로 표시하지 않는다
     prev_width: usize,
-    done: Vec<String>,
+    done: Vec<(String, Vec<CmdMark>)>,
     /// 최근에 밀려난 행의 평문 (화면 높이만큼) — 높이를 키우면 ConPTY가 이 행들을 화면으로 되살려
     /// 다시 그리므로, 그 행들이 또 밀려날 때 알아보고 건너뛴다
     recent: std::collections::VecDeque<String>,
     replay: std::collections::VecDeque<String>,
+    /// 주 화면에서 위로 밀려난 행 수 — 화면 행 r은 절대 행 scrolled + r이다 (명령 표식의 자리)
+    scrolled: u64,
+    /// 아직 밀려나지 않은 행에 단 명령 표식 (절대 행, 표식) — 단 순서대로
+    marks: Vec<(u64, CmdMark)>,
+    /// 지금 모으는 논리 줄에 붙은 표식
+    line_marks: Vec<CmdMark>,
+}
+
+/// 명령 경계 표식 (FR-C-26) — 셸이 알린 때(ts)와 함께. 그 행이 담긴 줄이 확정될 때 그 줄보다 먼저 나간다
+#[derive(Clone, Debug, PartialEq)]
+pub struct CmdMark {
+    pub mark: crate::shellint::ShellMark,
+    pub ts: i64,
 }
 
 fn row_plain(formatted: &str) -> String {
@@ -1072,7 +1157,7 @@ fn row_plain(formatted: &str) -> String {
 
 impl Spill {
     fn end_line(&mut self) {
-        self.done.push(std::mem::take(&mut self.line));
+        self.done.push((std::mem::take(&mut self.line), std::mem::take(&mut self.line_marks)));
         self.line_plain = 0;
     }
 }
@@ -1101,6 +1186,14 @@ impl vt100::Callbacks for Spill {
             self.end_line();
         } else if self.line.contains('\u{1b}') {
             self.line.push_str("\u{1b}[0m"); // 이어 붙이는 행 사이 — 앞 행의 색이 다음 행 기본색 칸으로 번지지 않게
+        }
+        // 이 행에 단 표식을 이 행이 든 논리 줄로 옮긴다 (FR-C-26)
+        let row = self.scrolled;
+        self.scrolled += 1;
+        if self.marks.iter().any(|(r, _)| *r <= row) {
+            let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.marks).into_iter().partition(|(r, _)| *r <= row);
+            self.marks = later;
+            self.line_marks.extend(now.into_iter().map(|(_, m)| m));
         }
         self.line.push_str(&fresh);
         self.line_plain += plain.len();
@@ -1163,8 +1256,11 @@ impl LineAssembler {
         self.parser.screen().size().0.get() as usize
     }
 
-    fn drain(&mut self, emit: &mut impl FnMut(String, Option<String>)) {
-        for l in self.parser.callbacks_mut().done.drain(..) {
+    fn drain(&mut self, emit: &mut impl FnMut(String, Option<String>), mark: &mut impl FnMut(CmdMark)) {
+        let done = std::mem::take(&mut self.parser.callbacks_mut().done);
+        for (l, marks) in done {
+            // 빈 줄이어도 표식은 낸다 — 다음에 적히는 줄 앞이라는 뜻은 같다
+            marks.into_iter().for_each(&mut *mark);
             let plain = row_plain(&l);
             if plain.is_empty() {
                 continue;
@@ -1174,7 +1270,29 @@ impl LineAssembler {
         }
     }
 
-    pub fn push(&mut self, data: &str, mut emit: impl FnMut(String, Option<String>)) {
+    /// 지금 커서 자리에 명령 표식을 단다 (FR-C-26). 셸은 표식을 줄 머리(0열)에서 낸다 —
+    /// 커서가 줄 중간이면(출력이 줄바꿈 없이 끝났다) 그 줄은 앞 명령의 것이라 다음 행에 단다.
+    /// 대체 화면(전체 화면 앱) 중이면 주 화면의 자리를 모른다 — 맨 위 행에 단다
+    pub fn mark(&mut self, m: CmdMark) {
+        let screen = self.parser.screen();
+        let row = if screen.alternate_screen() {
+            0
+        } else {
+            let (r, c) = screen.cursor_position();
+            r as u64 + u64::from(c > 0)
+        };
+        let cb = self.parser.callbacks_mut();
+        let at = cb.scrolled + row;
+        cb.marks.push((at, m));
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn push(&mut self, data: &str, emit: impl FnMut(String, Option<String>)) {
+        self.push_marked(data, emit, |_| {});
+    }
+
+    /// push + 명령 표식 — 표식은 그것이 달린 줄보다 먼저 `mark`로 나간다
+    pub fn push_marked(&mut self, data: &str, mut emit: impl FnMut(String, Option<String>), mut mark: impl FnMut(CmdMark)) {
         let mut rest = data;
         if !self.host_repaints {
             // 화면 지우기(clear·cls) — 아무도 다시 그려 주지 않으니 지우기 전에 밀어내 둔다
@@ -1189,16 +1307,24 @@ impl LineAssembler {
             }
         }
         self.parser.process(rest.as_bytes());
-        self.drain(&mut emit);
+        self.drain(&mut emit, &mut mark);
     }
 
     /// 세션 끝 — 화면에 남은 줄을 마저 확정한다
-    pub fn finish(&mut self, mut emit: impl FnMut(String, Option<String>)) {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn finish(&mut self, emit: impl FnMut(String, Option<String>)) {
+        self.finish_marked(emit, |_| {});
+    }
+
+    pub fn finish_marked(&mut self, mut emit: impl FnMut(String, Option<String>), mut mark: impl FnMut(CmdMark)) {
         // 주 화면으로 돌아가 여백을 풀고 화면 높이만큼 밀어낸다
         self.parser.process(b"\x1b[?1049l\x1b[r");
         self.scroll_off(self.screen_rows(), None);
         self.parser.callbacks_mut().end_line();
-        self.drain(&mut emit);
+        self.drain(&mut emit, &mut mark);
+        // 화면 아래 끝보다 뒤에 단 표식(마지막 행에서 낸 끝 표식) — 줄은 더 없다
+        let rest = std::mem::take(&mut self.parser.callbacks_mut().marks);
+        rest.into_iter().for_each(|(_, m)| mark(m));
     }
 }
 
@@ -1453,6 +1579,84 @@ mod tests {
         // 없는 워크스페이스는 빈 목록 (오류가 아니다 — 첫 실행에 DB가 없는 것이 정상이다)
         assert!(recaps(&dir, "없는워크스페이스").is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// FR-C-26 — 표식은 그것이 달린 행이 든 줄보다 먼저 나간다. 시작 표식은 첫 출력 행에,
+    /// 끝 표식은 다음 프롬프트 행에 달린다 (줄바꿈 없이 끝난 출력이면 그 다음 행)
+    #[test]
+    fn marks_come_out_right_before_their_row() {
+        use crate::shellint::ShellMark::{End, Start};
+        let out = std::cell::RefCell::new(Vec::<String>::new());
+        let line = |t: String, _: Option<String>| out.borrow_mut().push(t);
+        let mark = |m: CmdMark| out.borrow_mut().push(format!("<{:?}>", m.mark));
+        let mut a = LineAssembler::new(3, 40, false);
+        let at = |m| CmdMark { mark: m, ts: 0 };
+        a.push_marked("$ ls\r\n", line, mark);
+        a.mark(at(Start(Some("ls".into()))));
+        a.push_marked("f1\r\nf2\r\nf3\r\n", line, mark); // 화면 3행 — 여기서 이미 밀려나기 시작한다
+        a.mark(at(End(Some(0))));
+        a.push_marked("$ printf x\r\n", line, mark);
+        a.mark(at(Start(Some("printf x".into()))));
+        a.push_marked("x", line, mark); // 줄바꿈 없이 끝났다 — 끝 표식은 다음 행에
+        a.mark(at(End(Some(1))));
+        a.push_marked("\r\n$ ", line, mark);
+        a.finish_marked(line, mark);
+        assert_eq!(
+            out.into_inner(),
+            vec![
+                "$ ls", "<Start(Some(\"ls\"))>", "f1", "f2", "f3", "<End(Some(0))>", "$ printf x",
+                "<Start(Some(\"printf x\"))>", "x", "<End(Some(1))>", "$",
+            ]
+        );
+    }
+
+    /// FR-C-26 — 끝 표식이 화면 마지막 행 아래에 달려 끝내 밀려나지 않아도 세션 끝에 나간다
+    #[test]
+    fn a_mark_below_the_screen_still_comes_out_at_finish() {
+        let out = std::cell::RefCell::new(Vec::<String>::new());
+        let mut a = LineAssembler::new(2, 20, false);
+        a.push("a\r\nb", |t, _| out.borrow_mut().push(t));
+        a.mark(CmdMark { mark: crate::shellint::ShellMark::End(Some(0)), ts: 0 });
+        a.finish_marked(|t, _| out.borrow_mut().push(t), |_| out.borrow_mut().push("<end>".into()));
+        assert_eq!(out.into_inner(), vec!["a", "b", "<end>"]);
+    }
+
+    /// FR-C-26 — 스토어가 명령 행에 명령문 · 시각 · 종료 코드 · 스크롤백 범위를 적는다
+    #[test]
+    fn command_records_get_text_exit_and_range() {
+        let dir = std::env::temp_dir().join(format!("eqmux-cmd-{}", crate::workspace::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |t: &str| StoreMsg::Line { ws: "ws".into(), id: "s".into(), text: t.into(), styled: None };
+        let start = |t: &str, ts| StoreMsg::CommandStart { ws: "ws".into(), id: "s".into(), text: Some(t.into()), ts };
+        let end = |c, ts| StoreMsg::CommandEnd { ws: "ws".into(), id: "s".into(), exit: Some(c), ts };
+        let mut pending = vec![
+            line("$ ls"),
+            start("ls", 10),
+            line("f1"),
+            line("f2"),
+            end(0, 20),
+            line("$ false"),
+            start("false", 30),
+            end(1, 31), // 출력 없음 — 범위는 친 줄 하나
+            line("$ sleep 9"),
+            start("sleep 9", 40), // 끝 없이 세션이 끝났다
+        ];
+        let (mut dbs, mut cursors) = (HashMap::new(), HashMap::new());
+        flush(&dir, &mut dbs, &mut cursors, &mut pending);
+        drop(dbs);
+        let rows = commands(&dir, "ws", "s", None, 10).unwrap();
+        let got: Vec<_> = rows.iter().map(|r| (r.text.as_deref().unwrap(), r.exit_code, r.seq_from, r.seq_to, r.ended_at)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("sleep 9", None, Some(5), None, None),
+                ("false", Some(1), Some(4), Some(4), Some(31)),
+                ("ls", Some(0), Some(1), Some(3), Some(20)),
+            ]
+        );
+        assert_eq!(commands(&dir, "ws", "s", Some(rows[1].id), 10).unwrap().len(), 1, "커서 페이징");
+        assert!(commands(&dir, "nope", "s", None, 10).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

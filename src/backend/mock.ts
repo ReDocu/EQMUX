@@ -1196,6 +1196,7 @@ export class MockBackend implements Backend {
     if (evt.rateLimit !== undefined) sess.rateLimit = evt.rateLimit; // 한도 (0.6 F1)
     sess.stateReason = evt.stateReason; // 판정 근거 (0.6 §4) — 지금 상태의 것이라 없으면 지운다
     if (evt.degraded !== undefined) sess.degraded = evt.degraded; // 낮은 신뢰 (FR-G-27)
+    sess.versionGap = evt.versionGap; // 버전 범위 밖 (FR-D-62) — Rust가 매 방송에 싣는다. 없으면 범위 안
     sess.resumable = evt.resumable;
     sess.resumeReason = evt.resumable ? "대화 기록과 작업 폴더가 맞습니다" : "대화 기록 없음";
     if (evt.version) sess.agentVersion = evt.version;

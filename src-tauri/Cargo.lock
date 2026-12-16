@@ -1047,6 +1047,7 @@ dependencies = [
  "chrono",
  "image",
  "libc",
+ "mac-notification-sys",
  "notify",
  "objc2",
  "objc2-foundation",

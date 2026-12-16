@@ -7,8 +7,14 @@ export const dict: Record<string, string> = {
   "승인·거부는 터미널 페인에서 수행합니다.": "Approve or deny in the terminal pane.",
   개요: "Overview",
   관측: "Observation",
+  "최근 명령": "Recent commands",
+  "(명령문 없음)": "(no command text)",
   "저하 — 레지스트리 접근 불가 · 훅 + 프로세스 생존으로 유지":
     "Degraded — registry unreachable · maintained via hooks + process liveness",
+  "엔진 버전 {found} — 확인한 하한 {bound}보다 낮아 일부 상태가 덜 정확할 수 있습니다":
+    "Engine version {found} — older than the tested minimum {bound}; some status may be less precise",
+  "엔진 버전 {found} — 확인한 메이저({bound}.x)보다 새 버전이라 상태가 덜 정확할 수 있습니다":
+    "Engine version {found} — newer than the tested major ({bound}.x); status may be less precise",
   미배정: "Unassigned",
   서브에이전트: "Subagents",
   활동: "Activity",

@@ -80,6 +80,10 @@ pub struct Tracked {
     pub reason: Option<StateReason>,
     /// 마지막으로 받은 훅 (이벤트, ms) — 멈춤의 근거로 보인다
     pub last_hook: Option<(String, i64)>,
+    /// `<엔진> --version` 첫 줄 — SessionStart에서 한 번 읽는다 (FR-D-62)
+    pub cli_version: Option<String>,
+    /// 엔진 버전이 검증 범위 밖 (FR-D-62) — 레지스트리 저하(degraded)와 따로 들고, 방송에서 합친다
+    pub version_gap: Option<VersionGap>,
 }
 
 /// 상태 판정 근거 (§4) — 무엇이(event) 언제(ts, epoch ms) 이 상태로 바꿨나.
@@ -145,10 +149,12 @@ pub fn normalize_cli(cli: Option<&str>) -> String {
     }
 }
 
-/// 앱이 실측한 엔진 버전의 하한 (§4 CLI 버전 범위) — 이보다 낮으면 경고 한 번. 막지 않는다.
+/// 앱이 실측한 엔진 버전 범위 (§4 · FR-D-62) — (엔진, 하한, 실측한 마지막 메이저).
 /// Claude 2.1.316: 승인함 PermissionRequest 훅 · statusLine context_window/rate_limits 실측(2026-11-02).
-/// Codex 0.146.0: 훅 인라인 오버라이드·developer_instructions 실측(M37)
-pub const MIN_CLI: [(&str, &str); 2] = [(CLI_CLAUDE, "2.1.316"), (CLI_CODEX, "0.146.0")];
+/// Codex 0.146.0: 훅 인라인 오버라이드·developer_instructions 실측(M37).
+/// 위쪽은 메이저만 본다 — 마이너·패치는 매주 나오므로 막으면 늘 저하가 된다. 메이저가 바뀌면
+/// 레지스트리 경로·스키마가 바뀔 수 있다(R1) — 실측하기 전까지는 낮은 신뢰로 보인다
+pub const CLI_RANGE: [(&str, &str, u32); 2] = [(CLI_CLAUDE, "2.1.316", 2), (CLI_CODEX, "0.146.0", 0)];
 
 /// `2.1.316 (Claude Code)` · `codex-cli 0.155.1` → [2,1,316] — 점으로 이은 숫자 낱말 첫 개
 fn parse_version(line: &str) -> Option<Vec<u32>> {
@@ -157,19 +163,49 @@ fn parse_version(line: &str) -> Option<Vec<u32>> {
         .filter(|v| v.len() >= 2)
 }
 
-/// 버전 줄이 하한보다 낮으면 그 하한 (순수 함수). 못 읽은 줄·모르는 엔진은 None — 모르는 것으로 겁주지 않는다
-pub fn below_min(cli: &str, line: &str) -> Option<&'static str> {
-    let (_, min) = MIN_CLI.iter().find(|(c, _)| *c == cli)?;
-    (parse_version(line)? < parse_version(min)?).then_some(*min)
+/// 검증 범위 밖인 엔진 버전 (FR-D-62) — 세션 방송에 실려 '낮은 신뢰'의 이유가 된다.
+/// kind "low": 하한(bound)보다 낮다 · "major": 실측한 메이저(bound)보다 새 메이저다
+#[derive(Clone, Serialize, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionGap {
+    pub found: String,
+    pub kind: &'static str,
+    pub bound: String,
 }
 
-/// 세션 시작(SessionStart 훅)에서 부른다 — 버전 확인은 프로세스를 띄우므로 배경에서. 엔진·버전당 한 번만 알린다
+/// 버전 줄이 검증 범위 밖이면 그 이유 (순수 함수). 못 읽은 줄·모르는 엔진은 None — 모르는 것으로 겁주지 않는다
+pub fn version_gap(cli: &str, line: &str) -> Option<VersionGap> {
+    let (_, min, max_major) = CLI_RANGE.iter().find(|(c, _, _)| *c == cli)?;
+    let v = parse_version(line)?;
+    let found = v.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".");
+    if v < parse_version(min)? {
+        return Some(VersionGap { found, kind: "low", bound: (*min).into() });
+    }
+    (v[0] > *max_major).then(|| VersionGap { found, kind: "major", bound: max_major.to_string() })
+}
+
+/// 세션 시작(SessionStart 훅)에서 부른다 — 버전 확인은 프로세스를 띄우므로 배경에서.
+/// 범위 밖이면 그 세션을 낮은 신뢰로 표시해 방송하고(FR-D-62), 알림은 엔진·버전당 한 번만 낸다
 fn check_cli_version(app: &AppHandle, session: &str, cli: &str) {
     static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     let (app, session, cli) = (app.clone(), session.to_string(), cli.to_string());
     std::thread::spawn(move || {
         let Some(line) = crate::diag::cli_version(&cli) else { return };
-        let Some(min) = below_min(&cli, &line) else { return };
+        let gap = version_gap(&cli, &line);
+        // 세션에 싣는다 — 버전 줄은 늘(세션 상세의 '기동됨' 옆), 범위 밖이면 이유도
+        let rt: tauri::State<AgentRt> = app.state();
+        let evt = rt.by_uuid.lock().ok().and_then(|mut m| {
+            let uuid = current_uuid(&m, &session)?;
+            let t = m.get_mut(&uuid)?;
+            t.cli_version = Some(line.clone());
+            t.version_gap = gap.clone();
+            t.seq = next_seq();
+            Some(evt_of(t, &uuid))
+        });
+        if let Some(evt) = evt {
+            let _ = app.emit_to("main", "agent-state", evt); // 상태 전이가 아니다 — 알림 없이 방송만
+        }
+        let Some(gap) = gap else { return };
         let fresh = WARNED
             .lock()
             .map(|mut w| w.get_or_insert_with(HashSet::new).insert(format!("{cli} {line}")))
@@ -178,19 +214,26 @@ fn check_cli_version(app: &AppHandle, session: &str, cli: &str) {
             return;
         }
         let en = crate::setting_str(&app, "language").as_deref() == Some("en");
-        let (title, body) = if en {
-            (
+        let (title, body) = match (gap.kind, en) {
+            ("low", true) => (
                 format!("{cli} is older than tested"),
-                format!("Found {line}; EQMUX was tested with {min} or later. Some features (approval inbox, usage badges) may not work — update {cli}."),
-            )
-        } else {
-            (
+                format!("Found {line}; EQMUX was tested with {} or later. Some features (approval inbox, usage badges) may not work — update {cli}.", gap.bound),
+            ),
+            ("low", false) => (
                 format!("{cli} 버전이 확인 범위보다 낮습니다"),
-                format!("지금 {line} · EQMUX는 {min} 이상에서 확인했습니다. 일부 기능(승인함·사용량 표시)이 안 될 수 있습니다 — {cli}를 업데이트하세요."),
-            )
+                format!("지금 {line} · EQMUX는 {} 이상에서 확인했습니다. 일부 기능(승인함·사용량 표시)이 안 될 수 있습니다 — {cli}를 업데이트하세요.", gap.bound),
+            ),
+            (_, true) => (
+                format!("{cli} {} is a new major version", gap.found),
+                format!("EQMUX was tested up to {cli} {}.x. Session status may be less precise until EQMUX supports it.", gap.bound),
+            ),
+            (_, false) => (
+                format!("{cli} {}은 확인하지 않은 메이저 버전입니다", gap.found),
+                format!("EQMUX는 {cli} {}.x까지 확인했습니다. 지원 전까지 세션 상태가 덜 정확할 수 있습니다.", gap.bound),
+            ),
         };
         emit_item(&app, &session, "cli-version", &title, &body, false);
-        crate::diag::write(&format!("CLI-VERSION-LOW {cli} {line} < {min}"));
+        crate::diag::write(&format!("CLI-VERSION-GAP {cli} {line} {} {}", gap.kind, gap.bound));
     });
 }
 
@@ -382,6 +425,9 @@ pub struct AgentStateEvt {
     /// 상태 판정 근거 (§4) — 상태 칩 툴팁·세션 상세
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<StateReason>,
+    /// 엔진 버전이 검증 범위 밖 (FR-D-62) — 있으면 degraded도 참이다. 화면이 저하의 이유를 고른다
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_gap: Option<VersionGap>,
 }
 
 /// 방송할 근거 (순수 함수) — 멈춤이면 마지막 훅이 근거다(그 뒤로 아무것도 안 왔다). 아니면 마지막 전이
@@ -403,9 +449,10 @@ pub fn evt_of(t: &Tracked, uuid: &str) -> AgentStateEvt {
         subagents: t.subagents,
         cost_usd: t.cost_usd,
         resumable: resumable_of(t, uuid),
-        version: None,
+        version: t.cli_version.clone(),
         exit_code: None,
-        degraded: t.degraded,
+        // 레지스트리 저하(t.degraded)와 버전 범위 밖 — 둘 중 하나면 낮은 신뢰다 (FR-D-62·63)
+        degraded: t.degraded || t.version_gap.is_some(),
         seq: t.seq,
         since_ms: Some(t.status_ms),
         completed: false,
@@ -414,6 +461,7 @@ pub fn evt_of(t: &Tracked, uuid: &str) -> AgentStateEvt {
         context_pct: t.context_pct,
         rate_limit: t.rate_limit.clone(),
         reason: reason_of(t),
+        version_gap: t.version_gap.clone(),
     }
 }
 
@@ -757,6 +805,10 @@ fn show_os(app: &AppHandle, session: &str, title: &str, body: &str) {
             })
             .show();
     }
+    #[cfg(target_os = "macos")]
+    if show_mac(app, session, title, body) {
+        return;
+    }
     #[cfg(not(windows))]
     {
         let _ = session;
@@ -764,8 +816,48 @@ fn show_os(app: &AppHandle, session: &str, title: &str, body: &str) {
     }
 }
 
+/// 클릭을 기다리는 macOS 알림 상한 — 알림 하나가 스레드 하나를 쥐고 알림 센터에서 치워질 때까지 기다린다.
+/// 넘으면 클릭 없는 알림(플러그인)으로 낸다. 합침(FR-G-32)이 있어 보통은 세션 수 안쪽이다
+#[cfg(target_os = "macos")]
+const MAC_CLICK_WAITERS: usize = 16;
+
+/// macOS 알림 — 누르면 그 페인으로 (FR-G-33). NSUserNotification 대리자가 클릭을 알려 준다.
+/// 기다리는 스레드는 사람이 누르거나 알림 센터에서 치울 때 풀린다 (배너가 사라져도 센터에 남아 있으면 계속 기다린다).
+/// 앱 식별자는 플러그인과 같은 규칙 — 개발 빌드는 등록된 번들이 없어 터미널의 것을 빌린다. 둘이 같은 Once를 쓴다
+#[cfg(target_os = "macos")]
+fn show_mac(app: &AppHandle, session: &str, title: &str, body: &str) -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static WAITING: AtomicUsize = AtomicUsize::new(0);
+    if WAITING.fetch_add(1, Ordering::SeqCst) >= MAC_CLICK_WAITERS {
+        WAITING.fetch_sub(1, Ordering::SeqCst);
+        return false;
+    }
+    let bundle = if tauri::is_dev() { "com.apple.Terminal".to_string() } else { app.config().identifier.clone() };
+    let _ = mac_notification_sys::set_application(&bundle); // 이미 정했으면 AlreadySet — 그대로 간다
+    let (app2, session, title, body) = (app.clone(), session.to_string(), title.to_string(), body.to_string());
+    let spawned = std::thread::Builder::new().name("notify-click".into()).spawn(move || {
+        let r = mac_notification_sys::Notification::new()
+            .title(&title)
+            .message(&body)
+            .wait_for_click(true)
+            .send();
+        WAITING.fetch_sub(1, Ordering::SeqCst);
+        match r {
+            Ok(mac_notification_sys::NotificationResponse::Click)
+            | Ok(mac_notification_sys::NotificationResponse::ActionButton(_)) => activate_pane(&app2, &session),
+            Ok(_) => {}
+            Err(e) => crate::diag::write(&format!("NOTIFY-MAC failed: {e}")),
+        }
+    });
+    if spawned.is_err() {
+        WAITING.fetch_sub(1, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
 /// 알림을 눌렀다 — 창을 앞으로 올리고 어느 페인인지 프런트에 알린다
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn activate_pane(app: &AppHandle, session: &str) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -3029,17 +3121,33 @@ mod tests {
         assert!(apply_registry(&mut t, Some("idle"), None, 900_000));
         assert_eq!(reason_of(&t), r("registry", 900_000, None));
     }
-    /// §4 — 실측 하한보다 낮은 버전만 경고한다. 같거나 높으면, 못 읽으면 조용하다
+    /// §4 · FR-D-62 — 하한보다 낮거나 실측하지 않은 새 메이저면 범위 밖. 같거나 범위 안이면, 못 읽으면 조용하다
     #[test]
-    fn cli_version_below_min_warns_only_when_older() {
-        use super::below_min;
-        assert_eq!(below_min("claude", "2.1.316 (Claude Code)"), None);
-        assert_eq!(below_min("claude", "2.1.400 (Claude Code)"), None);
-        assert_eq!(below_min("claude", "2.0.999 (Claude Code)"), Some("2.1.316"));
-        assert_eq!(below_min("claude", "2.1.99 (Claude Code)"), Some("2.1.316"), "자리마다 수로 비교 — 문자열 비교면 99 > 316");
-        assert_eq!(below_min("codex", "codex-cli 0.155.1"), None);
-        assert_eq!(below_min("codex", "codex-cli 0.120.0"), Some("0.146.0"));
-        assert_eq!(below_min("claude", "garbage"), None, "못 읽으면 겁주지 않는다");
-        assert_eq!(below_min("gemini", "1.0.0"), None, "모르는 엔진");
+    fn cli_version_gap_flags_only_out_of_range() {
+        use super::version_gap;
+        let kind = |cli: &str, line: &str| version_gap(cli, line).map(|g| (g.kind, g.bound));
+        assert_eq!(kind("claude", "2.1.316 (Claude Code)"), None);
+        assert_eq!(kind("claude", "2.9.400 (Claude Code)"), None, "마이너·패치가 올라도 범위 안");
+        assert_eq!(kind("claude", "2.0.999 (Claude Code)"), Some(("low", "2.1.316".into())));
+        assert_eq!(kind("claude", "2.1.99 (Claude Code)"), Some(("low", "2.1.316".into())), "자리마다 수로 비교 — 문자열 비교면 99 > 316");
+        assert_eq!(kind("claude", "3.0.0 (Claude Code)"), Some(("major", "2".into())));
+        assert_eq!(kind("codex", "codex-cli 0.155.1"), None);
+        assert_eq!(kind("codex", "codex-cli 0.120.0"), Some(("low", "0.146.0".into())));
+        assert_eq!(kind("codex", "codex-cli 1.0.0"), Some(("major", "0".into())));
+        assert_eq!(version_gap("claude", "2.0.1 (Claude Code)").unwrap().found, "2.0.1");
+        assert_eq!(kind("claude", "garbage"), None, "못 읽으면 겁주지 않는다");
+        assert_eq!(kind("gemini", "1.0.0"), None, "모르는 엔진");
+    }
+    /// FR-D-62 — 버전 범위 밖은 레지스트리 저하와 따로 들지만 방송에서는 낮은 신뢰로 합쳐진다
+    #[test]
+    fn version_gap_marks_broadcast_degraded() {
+        let mut t = super::Tracked::default();
+        assert!(!super::evt_of(&t, "u").degraded);
+        t.version_gap = super::version_gap("claude", "2.0.1");
+        t.cli_version = Some("2.0.1 (Claude Code)".into());
+        let e = super::evt_of(&t, "u");
+        assert!(e.degraded && e.version_gap.is_some());
+        assert_eq!(e.version.as_deref(), Some("2.0.1 (Claude Code)"));
+        assert!(!t.degraded, "레지스트리 저하 표식은 건드리지 않는다 — scan의 전환 판정이 그것만 본다");
     }
 }

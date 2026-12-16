@@ -1,7 +1,8 @@
 // 이벤트 피드 — 셸 하나의 종료는 한 줄 (U175)
 import { expect, test } from "vitest";
-import { dropExitTwins, feedLevel, feedTime } from "./events";
-import type { EventRow } from "./events";
+import { dropExitTwins, feedLevel, feedTime, mergeFeed, olderCursor } from "./events";
+import type { EventRow, FeedEvent } from "./events";
+import { headContinues } from "./feedPager";
 
 test("오늘이 아닌 이벤트는 날짜를 붙인다 — 오늘 것은 시각만 (U179)", () => {
   const now = new Date(2026, 10, 3, 21, 45);
@@ -44,4 +45,26 @@ test("로그 레벨은 번역 전 원문으로 — 에이전트 종료는 '종�
   expect(lv("state", "dead → busy · 재개")).toBe("info"); // 재개는 오류가 아니다
   expect(lv("state", "busy → waiting")).toBe("warn");
   expect(lv("state", "프로세스 종료 · exit 2")).toBe("error");
+});
+
+const fe = (workspaceId: string, id: number, ts: number): FeedEvent => ({ id, ts, time: "", workspaceId, kind: "app", message: "" });
+
+test("다음 쪽 커서는 워크스페이스마다 보인 가장 오래된 id다 (FR-G-43)", () => {
+  const c = olderCursor([fe("a", 9, 900), fe("b", 4, 800), fe("a", 7, 700)]);
+  expect(c.get("a")).toBe(7);
+  expect(c.get("b")).toBe(4);
+  expect(c.has("c")).toBe(false); // 보인 것이 없으면 처음부터 — 첫 쪽에 못 든 것은 전부 더 오래되었다
+});
+
+test("쪽을 합치면 새것부터 · 같은 행은 한 번", () => {
+  const m = mergeFeed([fe("a", 2, 200), fe("b", 2, 300)], [fe("a", 2, 200), fe("a", 1, 100)]);
+  expect(m.map((e) => `${e.workspaceId}${e.id}`)).toEqual(["b2", "a2", "a1"]); // 다른 워크스페이스의 같은 id는 다른 행이다
+});
+
+test("새로 읽은 첫 쪽이 앞 첫 쪽과 겹치지 않으면 이어지지 않는다 — 더 읽은 쪽을 버릴 때", () => {
+  const prev = [fe("a", 5, 500), fe("a", 4, 400)];
+  expect(headContinues(prev, [fe("a", 6, 600), fe("a", 5, 500)], 2)).toBe(true);
+  expect(headContinues(prev, [fe("a", 8, 800), fe("a", 7, 700)], 2)).toBe(false); // 사이의 6이 빠진다
+  expect(headContinues(prev, [fe("a", 8, 800)], 2)).toBe(true); // 한 쪽을 못 채웠으면 전부 읽은 것이다
+  expect(headContinues([], [fe("a", 8, 800), fe("a", 7, 700)], 2)).toBe(true);
 });
