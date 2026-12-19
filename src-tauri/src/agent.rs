@@ -783,27 +783,21 @@ fn notify_done(app: &AppHandle, session: &str, kind: &str, detail: Option<&str>)
 
 /// OS 알림 한 건. Windows는 토스트를 직접 띄워 누르면 그 페인으로 간다 (P2 · 필요 기능 A2) —
 /// 창을 앞으로 올리고 main 창에 `notify-activate {session}`을 보낸다. 페인 이동은 프런트 몫이다.
-/// 다른 OS는 알림 플러그인 그대로(누르기 동작 없음).
+/// macOS는 클릭을 기다리는 알림(show_mac), 그 밖은 알림 플러그인 그대로(누르기 동작 없음).
 fn show_os(app: &AppHandle, session: &str, title: &str, body: &str) {
     #[cfg(windows)]
     {
-        use tauri_winrt_notification::Toast;
         // 알림 플러그인과 같은 규칙 — 설치본만 앱 AUMID를 쓰고, 빌드 폴더에서 돈 exe는 등록된
         // AUMID가 없어 PowerShell의 것을 빌린다 (안 그러면 토스트가 아예 안 뜬다)
         let dev = std::env::current_exe()
             .ok()
             .and_then(|e| e.parent().map(|d| d.to_string_lossy().to_lowercase()))
             .is_some_and(|d| d.ends_with(r"\target\debug") || d.ends_with(r"\target\release"));
-        let app_id = if dev { Toast::POWERSHELL_APP_ID.to_string() } else { app.config().identifier.clone() };
-        let (app2, session) = (app.clone(), session.to_string());
-        let _ = Toast::new(&app_id)
-            .title(title)
-            .text1(body)
-            .on_activated(move |_| {
-                activate_pane(&app2, &session);
-                Ok(())
-            })
-            .show();
+        let app_id = if dev { POWERSHELL_APP_ID.to_string() } else { app.config().identifier.clone() };
+        let (app2, sess) = (app.clone(), session.to_string());
+        if let Err(e) = show_toast(&app_id, session, title, body, move || activate_pane(&app2, &sess)) {
+            crate::diag::write(&format!("NOTIFY-WIN failed: {e}"));
+        }
     }
     #[cfg(target_os = "macos")]
     if show_mac(app, session, title, body) {
@@ -814,6 +808,51 @@ fn show_os(app: &AppHandle, session: &str, title: &str, body: &str) {
         let _ = session;
         let _ = app.notification().builder().title(title).body(body).show();
     }
+}
+
+/// 빌드 폴더에서 돈 exe가 빌리는 PowerShell의 AUMID (tauri-winrt-notification의 Toast::POWERSHELL_APP_ID)
+#[cfg(windows)]
+const POWERSHELL_APP_ID: &str = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe";
+
+/// Windows 토스트 — 세션을 태그로 단다. 같은 태그·그룹의 새 토스트는 알림 센터에서 앞 것을 대신한다
+/// (macOS show_mac과 같은 규칙: 세션마다 최신 알림 하나만 남는다). 태그는 64자 상한이라 세션 id의 해시를 쓴다.
+/// 알림 XML 1.0은 제어 문자를 받지 않는다 — 터미널에서 온 글에 섞여 있으면 LoadXml이 실패하므로 뺀다
+#[cfg(windows)]
+fn show_toast(app_id: &str, session: &str, title: &str, body: &str, on_click: impl Fn() + Send + 'static) -> windows::core::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::ToastNotificationManager;
+    let toast = toast(session, title, body)?;
+    toast.Activated(&TypedEventHandler::new(move |_, _| {
+        on_click();
+        Ok(())
+    }))?;
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id))?.Show(&toast)
+}
+
+/// 토스트 한 건을 만든다(띄우지는 않는다) — 글 · 세션 태그 · 그룹
+#[cfg(windows)]
+fn toast(session: &str, title: &str, body: &str) -> windows::core::Result<windows::UI::Notifications::ToastNotification> {
+    use std::hash::{Hash, Hasher};
+    use windows::core::HSTRING;
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::ToastNotification;
+    let text = |s: &str| {
+        let s: String = s.chars().filter(|c| !c.is_control() || *c == '\n').collect();
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    };
+    let xml = XmlDocument::new()?;
+    xml.LoadXml(&HSTRING::from(format!(
+        r#"<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
+        text(title),
+        text(body)
+    )))?;
+    let toast = ToastNotification::CreateToastNotification(&xml)?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    session.hash(&mut h);
+    toast.SetTag(&HSTRING::from(format!("{:016x}", h.finish())))?;
+    toast.SetGroup(&HSTRING::from("eqmux"))?;
+    Ok(toast)
 }
 
 /// 클릭을 기다리는 macOS 알림 상한 — 알림 하나가 스레드 하나와, 메인 스레드에서 0.5초마다 알림 센터를 보는
@@ -2332,6 +2371,22 @@ mod tests {
         Tracked, RECAP_MAX, TURN_DONE_MIN_MS,
     };
     use std::collections::HashMap;
+
+    /// Windows 토스트 — 같은 세션은 같은 태그(알림 센터에서 앞 것을 대신한다), 다른 세션은 다른 태그.
+    /// 터미널에서 온 제어 문자 · XML 특수 문자가 섞여도 만들어진다. 띄우지는 않는다
+    #[cfg(windows)]
+    #[test]
+    fn toast_is_tagged_per_session() {
+        let a = super::toast("kai@eqmux-1e3b93", "카이 · 승인 대기", "x < y && \x1b[1m'z\"\n둘째 줄").unwrap();
+        let b = super::toast("kai@eqmux-1e3b93", "카이 · 완료", "끝").unwrap();
+        let c = super::toast("noa@eqmux-1e3b93", "노아 · 승인 대기", "x").unwrap();
+        assert_eq!(a.Tag().unwrap(), b.Tag().unwrap());
+        assert_ne!(a.Tag().unwrap(), c.Tag().unwrap());
+        assert!(a.Tag().unwrap().len() <= 64);
+        assert_eq!((a.Group().unwrap().to_string(), c.Group().unwrap().to_string()), ("eqmux".into(), "eqmux".into()));
+        let xml = a.Content().unwrap().GetXml().unwrap().to_string();
+        assert!(xml.contains("카이 · 승인 대기") && xml.contains("x &lt; y &amp;&amp; [1m'z") && xml.contains("둘째 줄"), "{xml}");
+    }
 
     /// 추적 하나 — 상태 이름만 갈아 끼운다. 나머지는 기본값(훅 없음·채택 아님)
     fn tracked(status: &str) -> Tracked {

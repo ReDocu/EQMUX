@@ -33,8 +33,9 @@ unicode-width = "0.2"
 webview2-com = "0.38"
 # ICoreWebView2 → _19 cast (R1 메모리 목표) — webview2-com이 쓰는 0.61 그대로, 새로 받는 것 없음
 windows-core = "0.61"
-# 알림 클릭 → 페인 (P2 · 필요 기능 A2) — 알림 플러그인이 이미 쓰는 그 크레이트. 플러그인은 활성화 콜백을 내주지 않는다
-tauri-winrt-notification = "0.7"
+# 알림 클릭 → 페인 (P2 · 필요 기능 A2) · 세션마다 최신 토스트 하나(태그) — 알림 플러그인(tauri-winrt-notification)이
+# 이미 쓰는 0.61 그대로, 새로 받는 것 없음. 플러그인은 활성화 콜백을, 그 크레이트는 태그를 내주지 않는다
+windows = { version = "0.61", features = ["Foundation", "Data_Xml_Dom", "UI_Notifications"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",

@@ -958,8 +958,7 @@ async fn pty_spawn(
         let repo = (Path::new(&dir) != home_dir()).then(|| agent::repo_root(&dir));
         let shim = app.path().app_data_dir().ok().map(|r| r.join("shim")).filter(|d| d.is_dir() && repo.is_some());
         // 셸 시작 파일 — 모든 zsh·bash 페인. shim은 저장소 페인(EQMUX_REPO)에서만 앞에 둔다(B343: 로그인 셸의
-        // path_helper가 밀어도 되찾는다). 셸 통합 표식(OSC 133, FR-C-26)은 어느 페인에서나 낸다
-        #[cfg(not(windows))]
+        // path_helper가 밀어도 되찾는다). 셸 통합 표식(OSC 133, FR-C-26)은 어느 페인에서나 낸다. Windows는 PowerShell 페인만
         let init = app.path().app_data_dir().ok().map(|r| r.join("shell")).filter(|d| d.is_dir());
         let builders = shell_candidates(shell)
             .into_iter()
@@ -974,6 +973,8 @@ async fn pty_spawn(
                         b.env(k, v);
                     }
                 }
+                #[cfg(windows)]
+                b.args(shell_launch(&c, init.as_deref()));
                 b.cwd(&dir);
                 // 일반 셸에서도 `eqmux ping` 같은 CLI(PRD I)가 잡히게 PATH 앞에 앱 폴더를 붙인다
                 let mut path = std::env::var("PATH").unwrap_or_default();
@@ -3070,12 +3071,37 @@ fn write_claude_shim(root: &Path, guard: &serde_json::Value) {
         root.join("guard-settings.json"),
         serde_json::json!({ "hooks": { "PreToolUse": [guard] } }).to_string(),
     );
-    // cmd: 지연 확장 대신 `call set` — 지연 확장은 인자(%*) 속 `!`를 먹는다
+    // cmd: 지연 확장 대신 `call set` — 지연 확장은 인자(%*) 속 `!`를 먹는다.
+    // U221(아래 sh와 같은 규칙) — 앞부분 비교는 `*` 치환으로 저장소 경로까지 떼고 다시 붙여 같은지 본다.
+    // git에서는 ASCII뿐인 상대 경로(--show-cdup)만 받고 절대 경로는 pushd 뒤 %CD%로 얻는다 — for /f는
+    // 콘솔 코드 페이지(949)로 읽어 --show-toplevel의 UTF-8 한글 경로가 깨진다
     #[cfg(windows)]
     let _ = std::fs::write(
         dir.join("claude.cmd"),
-        "@echo off\r\nsetlocal\r\nset \"SELF=%~dp0\"\r\nset \"SELF=%SELF:~0,-1%\"\r\n\
-         call set \"PATH=%%PATH:%SELF%;=%%\"\r\nclaude --settings \"%~dp0..\\guard-settings.json\" %*\r\n",
+        [
+            "@echo off",
+            "setlocal",
+            r#"set "SELF=%~dp0""#,
+            r#"set "SELF=%SELF:~0,-1%""#,
+            r#"call set "PATH=%%PATH:%SELF%;=%%""#,
+            "if not defined EQMUX_REPO goto run",
+            r#"set "HERE=%CD%\""#,
+            r#"set "REPO=%EQMUX_REPO:/=\%""#,
+            r#"if "%REPO:~-1%"=="\" set "REPO=%REPO:~0,-1%""#,
+            r#"call set "REST=%%HERE:*%REPO%\=%%""#,
+            r#"if /i "%REPO%\%REST%"=="%HERE%" goto run"#,
+            r#"set "IN=""#,
+            r#"set "TOP=.""#,
+            r#"for /f "delims=" %%t in ('git rev-parse --is-inside-work-tree --show-cdup 2^>nul') do if defined IN (set "TOP=%%t") else set "IN=%%t""#,
+            r#"if not "%IN%"=="true" goto run"#,
+            r#"pushd "%TOP%""#,
+            r#"set "EQMUX_REPO=%CD:\=/%""#,
+            "popd",
+            ":run",
+            r#"claude --settings "%~dp0..\guard-settings.json" %*"#,
+            "",
+        ]
+        .join("\r\n"),
     );
     // 페인을 연 저장소 밖으로 cd해서 띄웠으면 지금 선 git 저장소가 경계다 — 그 저장소에서 일하려고 띄운 것이다.
     // 페인 저장소 안(하위 폴더·서브모듈 포함)이면 그대로 둔다 (U221)
@@ -3095,7 +3121,6 @@ fn write_claude_shim(root: &Path, guard: &serde_json::Value) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755));
     }
-    #[cfg(unix)]
     write_shell_init(root);
 }
 
@@ -3170,6 +3195,60 @@ fn write_shell_init(root: &Path) {
          PATH=\"$_eqmux_shim${p:+:$p}\"\n}\n\
          PROMPT_COMMAND=\"_eqmux_shim_first${PROMPT_COMMAND:+;$PROMPT_COMMAND}\"\n_eqmux_shim_first\n",
     );
+}
+
+/// PowerShell 페인 셸 통합 (FR-C-26, zsh 판과 같은 OSC 133 A · C · D) — 사용자 프로필을 다 읽은 뒤 불린다.
+/// 프로필이 정한 prompt와 PSReadLine의 PSConsoleHostReadLine을 감싼다: 줄을 받으면 C(명령문, %인코딩 UTF-8),
+/// 다음 프롬프트에서 D(종료 코드)와 A. 원래 prompt가 앞 명령의 실패($?)를 보도록 실패였으면 `Write-Error -ea Ignore`로
+/// $?를 되돌린 뒤 부른다(VS Code와 같은 방법 — $Error에는 남지 않는다). PowerShell 5.1과 7 모두에서 돈다.
+// ponytail: 종료 코드는 $? · $LASTEXITCODE로 짐작한다 — 네이티브 명령 실패 뒤 cmdlet이 실패하면 앞의 코드가 나온다.
+// PSReadLine이 없는 셸(화면 낭독기 모드 등)은 명령문을 몰라 기록하지 않는다
+#[cfg(windows)]
+const PWSH_INIT: &str = r#"$global:__eqmux = @{ Ran = $false; Prompt = $function:prompt; ReadLine = $function:PSConsoleHostReadLine }
+if ($global:__eqmux.ReadLine) {
+  function global:PSConsoleHostReadLine {
+    $line = & $global:__eqmux.ReadLine
+    if ("$line".Trim()) {
+      $global:__eqmux.Ran = $true
+      [Console]::Write("$([char]27)]133;C;cmdline_url=$([uri]::EscapeDataString("$line"))$([char]7)")
+    }
+    $line
+  }
+}
+function global:prompt {
+  $ok = $global:?
+  $out = ''
+  if ($global:__eqmux.Ran) {
+    $code = if ($ok) { 0 } elseif ($global:LASTEXITCODE) { $global:LASTEXITCODE } else { 1 }
+    $out = "$([char]27)]133;D;$code$([char]7)"
+    $global:__eqmux.Ran = $false
+  }
+  if (-not $ok) { Write-Error 'eqmux' -ErrorAction Ignore }
+  $p = if ($global:__eqmux.Prompt) { & $global:__eqmux.Prompt } else { "PS $($executionContext.SessionState.Path.CurrentLocation)> " }
+  "$out$([char]27)]133;A$([char]7)$p"
+}
+"#;
+
+#[cfg(windows)]
+fn write_shell_init(root: &Path) {
+    let dir = root.join("shell").join("pwsh");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("eqmux.ps1"), PWSH_INIT);
+}
+
+/// PowerShell 페인을 띄울 인자 — 셸 통합 스크립트(write_shell_init)를 프로필 다음에 읽는다. 스크립트 파일을 바로
+/// 돌리지 않고 글을 scriptblock으로 만들어 점 소싱한다 — 실행 정책(Windows PowerShell 기본값 Restricted)에 막히지
+/// 않고, 사용자의 실행 정책도 바꾸지 않는다. 읽기에 실패해도 평소 셸로 뜬다(try). 다른 셸 · 스크립트가 없으면 인자 없음
+#[cfg(windows)]
+fn shell_launch(shell: &str, init: Option<&Path>) -> Vec<String> {
+    let name = Path::new(shell).file_stem().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    let Some(file) = init.map(|d| d.join("pwsh").join("eqmux.ps1")).filter(|f| f.is_file()) else { return Vec::new() };
+    if name != "pwsh" && name != "powershell" {
+        return Vec::new();
+    }
+    let path = file.to_string_lossy().replace('\'', "''");
+    let cmd = format!("try {{ . ([scriptblock]::Create([IO.File]::ReadAllText('{path}'))) }} catch {{}}");
+    vec!["-NoExit".into(), "-Command".into(), cmd]
 }
 
 /// 셸 페인을 띄울 인자·환경 (B343) — shim이 걸린 zsh·bash는 write_shell_init의 시작 파일로 띄운다.
@@ -3901,6 +3980,7 @@ mod tests {
         {
             let cmd = std::fs::read_to_string(root.join("shim").join("claude.cmd")).unwrap();
             assert!(cmd.contains(r"%~dp0..\guard-settings.json") && !cmd.contains(&root_s), "{cmd}");
+            assert!(cmd.contains("--show-cdup") && cmd.contains(r#"set "EQMUX_REPO=%CD:\=/%""#), "U221 — cd한 저장소를 따른다: {cmd}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -3952,6 +4032,81 @@ mod tests {
             vec![Start(Some("echo \"a;b 한\"".into())), End(Some(0)), Start(Some("false".into())), End(Some(1)), Start(Some("exit".into()))],
             "{out:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// FR-C-26 Windows — 실제 PowerShell이 셸 통합 스크립트를 읽고, ConPTY 너머로 명령마다 OSC 133 C(명령문) ·
+    /// D(종료 코드)를 낸다. 사용자 프로필이 끼지 않게 -NoProfile로 띄운다. pwsh가 없으면 건너뛴다
+    #[cfg(windows)]
+    #[test]
+    fn pwsh_pane_reports_command_marks() {
+        use super::{shell_launch, shellint, write_shell_init};
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        use std::io::{Read, Write};
+        if std::process::Command::new("pwsh").args(["-NoProfile", "-Command", "exit"]).output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("eqmux-osc-{}", workspace::now_ms()));
+        write_shell_init(&root);
+        let args = shell_launch("C:/Program Files/PowerShell/7/pwsh.exe", Some(&root.join("shell")));
+        assert_eq!(args[..2], ["-NoExit", "-Command"]);
+        assert!(shell_launch("cmd.exe", Some(&root.join("shell"))).is_empty() && shell_launch("pwsh.exe", None).is_empty());
+        use shellint::ShellMark::{End, Prompt, Start};
+        // PowerShell 7과 Windows PowerShell 5.1 둘 다. 모듈 경로는 셸이 스스로 짜게 비운다 — pwsh 아래에서 띄운
+        // 5.1은 7의 경로를 물려받아 PSReadLine을 못 읽는다
+        for shell in ["pwsh.exe", "powershell.exe"] {
+            let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 120, pixel_width: 0, pixel_height: 0 }).unwrap();
+            let mut b = CommandBuilder::new(shell);
+            b.arg("-NoProfile");
+            // 프로필이 정한 prompt 자리 — 앞 명령의 성공($?)을 보는 테마(oh-my-posh 등)처럼 만든다
+            let theme = "function global:prompt { if ($?) { 'OK> ' } else { 'ERR> ' } }; ";
+            b.args([args[0].clone(), args[1].clone(), format!("{theme}{}", args[2])]);
+            b.env_remove("PSModulePath");
+            b.cwd(&root);
+            let mut child = pair.slave.spawn_command(b).unwrap();
+            drop(pair.slave);
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut w = pair.master.take_writer().unwrap();
+            // 프롬프트(A)가 뜰 때마다 다음 명령을 친다. ConPTY의 커서 위치 요청(INHERIT_CURSOR)에는 답한다
+            let cmds = ["echo \"a;b 한\"\r", "cmd /c exit 3\r", "exit\r"];
+            let (mut sent, mut out, mut marks) = (0, String::new(), Vec::new());
+            let mut osc = shellint::OscScanner::default();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while std::time::Instant::now() < end && marks.last() != Some(&Start(Some("exit".into()))) {
+                let Ok(chunk) = rx.recv_timeout(std::time::Duration::from_millis(200)) else { continue };
+                let s = String::from_utf8_lossy(&chunk).into_owned();
+                if s.contains("\x1b[6n") {
+                    w.write_all(b"\x1b[1;1R").unwrap();
+                }
+                for (_, m) in osc.feed(&s) {
+                    if m != Prompt {
+                        marks.push(m);
+                    } else if let Some(c) = cmds.get(sent) {
+                        w.write_all(c.as_bytes()).unwrap();
+                        sent += 1;
+                    }
+                }
+                out.push_str(&s);
+            }
+            let _ = child.kill();
+            assert_eq!(
+                marks,
+                vec![Start(Some("echo \"a;b 한\"".into())), End(Some(0)), Start(Some("cmd /c exit 3".into())), End(Some(3)), Start(Some("exit".into()))],
+                "{shell}: {out:?}"
+            );
+            // 감싼 prompt가 원래 prompt를 그리고, 원래 prompt는 앞 명령의 실패를 본다
+            let after = |m: &str| out.split(m).nth(1).map(|s| s.contains("ERR> ") && !s.contains("OK> "));
+            assert_eq!((out.contains("OK> "), after("cmdline_url=cmd%20%2Fc%20exit%203")), (true, Some(true)), "{shell}: {out:?}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

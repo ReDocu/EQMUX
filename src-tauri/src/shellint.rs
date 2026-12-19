@@ -4,7 +4,7 @@
 //   ESC ] 133 ; D ; <종료 코드> BEL          명령 끝
 // 끝맺음은 BEL 또는 ST(ESC \). 읽기 경계에서 잘린 표식은 다음 읽기와 이어 읽는다.
 // 표식은 출력에서 빼지 않는다 — xterm.js와 vt100 둘 다 모르는 OSC는 그냥 버린다.
-// 표식이 없는 세션(cmd · PowerShell · fish, 시작 파일 없이 뜬 셸)에서는 명령을 기록하지 않는다 (FR-C-26).
+// 표식이 없는 세션(cmd · Git Bash · bash · fish, 시작 파일 없이 뜬 셸)에서는 명령을 기록하지 않는다 (FR-C-26).
 
 /// 셸이 알린 명령 경계 하나
 #[derive(Clone, Debug, PartialEq)]
