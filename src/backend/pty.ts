@@ -165,7 +165,25 @@ export function humanTyping(id: string): boolean {
 
 export function writePty(id: string, data: string): void {
   if (!isTauri()) return;
-  void invoke("pty_write", { id, data }).catch(() => {});
+  void invoke("pty_write", { id, data }).catch((e) => reportDroppedInput(id, e));
+}
+
+/** 셸에 닿지 못한 입력 — 조용히 버리면 "키보드가 안 먹는다"만 남고 원인이 안 보였다.
+ *  진단 로그에 남기고 화면에 알린다. 막힌 동안은 키마다 실패하므로 세션당 10초에 한 번, 그사이 개수를 묶는다.
+ *  ui·i18n은 늦게 가져온다 — 둘 다 이 파일을 거쳐 올라오는 순환을 피한다 (state.ts openOrExplain과 같은 방식) */
+const dropped = new Map<string, { at: number; n: number }>();
+function reportDroppedInput(id: string, e: unknown): void {
+  const d = dropped.get(id) ?? { at: 0, n: 0 };
+  dropped.set(id, d);
+  d.n++;
+  const now = Date.now();
+  if (now - d.at < 10_000) return;
+  void invoke("diag_note", { text: `PTY-INPUT-DROPPED session=${id} keys=${d.n} ${String(e)}` }).catch(() => {});
+  d.at = now;
+  d.n = 0;
+  void Promise.all([import("../components/ui"), import("../i18n")])
+    .then(([ui, i18n]) => ui.notify(i18n.tf("입력이 셸에 전달되지 않았습니다 — {err}", { err: i18n.tErr(e) })))
+    .catch(() => {});
 }
 
 /** 터미널 인스턴스 폐기 훅 — TerminalPane이 등록한다 (pty ← TerminalPane 순환 import 회피).

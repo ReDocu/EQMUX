@@ -177,4 +177,8 @@ export const dict: Record<string, string> = {
   "작업 중": "Working",
   대기: "Idle",
   "기동 중": "Starting",
+  // ── 입력 실패 알림 (pty.ts writePty) — 뒤의 둘은 Rust pty_write 오류 원문 ──
+  "입력이 셸에 전달되지 않았습니다 — {err}": "Input did not reach the shell — {err}",
+  "입력 대기열이 가득 찼습니다 — 셸이 입력을 읽지 않고 있습니다": "Input queue is full — the shell is not reading input",
+  "세션 입력이 닫혔습니다": "Session input is closed",
 };

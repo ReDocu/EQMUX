@@ -186,11 +186,19 @@ export function startDiagnostics(): void {
 
   // 숨김 동안의 정기 점검은 건너뛴다 (최적화 D7) — 다시 보일 때 아래 visibilitychange가 한 번 돈다
   const timer = setInterval(() => !document.hidden && void sweep("sweep", false), SWEEP_MS);
-  // 웹뷰 생사 (BR-18) — 끊기면 Rust가 진단 로그에 남긴다. 숨김 여부를 같이 보내 스로틀을 오탐하지 않게
-  const alive = () => void invoke("diag_alive", { hidden: document.hidden }).catch(() => undefined);
+  // 웹뷰 생사 (BR-18) — 끊기면 Rust가 진단 로그에 남긴다. 숨김 여부를 같이 보내 스로틀을 오탐하지 않게.
+  // 2초 간격이라 10초짜리 멈춤도 잡힌다. late = 이 타이머가 제때보다 늦은 만큼 — 화면이 굳은 것과
+  // 앱 메인 스레드가 막힌 것을 Rust가 가른다 (diag.rs diag_alive)
+  const ALIVE_MS = 2_000;
+  const alive = (late = 0) => void invoke("diag_alive", { hidden: document.hidden, late }).catch(() => undefined);
+  let due = Date.now() + ALIVE_MS;
   alive();
-  setInterval(alive, 10_000);
-  document.addEventListener("visibilitychange", alive);
+  setInterval(() => {
+    const now = Date.now();
+    alive(Math.max(0, now - due));
+    due = now + ALIVE_MS;
+  }, ALIVE_MS);
+  document.addEventListener("visibilitychange", () => alive());
   addEventListener("focus", () => void sweep("focus", false));
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) void sweep("visible", false);

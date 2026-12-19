@@ -10,7 +10,7 @@ import { t, tf } from "../i18n";
 import { backend } from "./mock";
 import { humanTyping, isTauri, onForgetSession, writePty } from "./pty";
 import { jumpToSession, setFocusRequest } from "../state";
-import { canInject, effectiveTitle, limitHit, sessionName } from "../types";
+import { canInject, effectiveTitle, limitHit, nameBesideNo, sessionName, slotNo } from "../types";
 import { settings } from "./settings";
 import { notifyLocal } from "./attention";
 
@@ -369,11 +369,15 @@ export function startDirectorySync(): () => void {
       .filter((s) => labels.has(s.workspaceId))
       .map((s) => {
         const p = personas.find((x) => x.id === s.personaId);
+        const name = sessionName(s, p);
         return {
           session: s.id,
           workspace: s.workspaceId,
           project: labels.get(s.workspaceId)!,
-          name: sessionName(s, p),
+          name,
+          // 페인 헤더에 보이는 그대로 "01 EQMUX" — Claude 세션 이름(@ 목록)으로 쓴다 (eqmux _title).
+          // 번호는 슬롯이다: 헤더 번호 칸(paneNo)은 Claude 이름 끝 조각을 따르므로 그쪽을 쓰면 서로 되먹인다
+          label: `${slotNo(s.slot)} ${nameBesideNo(s.slot, name)}`,
           persona: p?.name ?? "",
           job: s.jobId ?? "",
           title: effectiveTitle(s, p) ?? null, // Rust Option — 직함 없음은 None

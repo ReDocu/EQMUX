@@ -114,6 +114,11 @@ describe("paneNo", () => {
     expect(paneNo({ slot: 3, peerName: "redocu-05" })).toBe("03");
     expect(paneNo({ slot: 5, peerName: "redocu-05" })).toBe("05");
   });
+
+  test("앱이 붙인 이름(번호 + 페인 이름)이면 슬롯 번호 — 이름 속 -의 끝 조각을 쓰지 않는다", () => {
+    expect(paneNo({ slot: 1, peerName: "01 my-app" })).toBe("01");
+    expect(paneNo({ slot: 3, peerName: "01 EQMUX" })).toBe("03"); // 띄운 뒤 페인을 옮겼다
+  });
 });
 
 // 번호 칸이 피어 끝 조각이면 이름의 슬롯 번호를 떼지 않는다 — 03이 화면에서 사라졌다 (B83)

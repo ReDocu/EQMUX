@@ -311,8 +311,11 @@ export const slotBesideNo = (slot: number, no: string): string | undefined =>
 /** 페인 번호 칸 — Claude Code가 붙인 세션 이름이 있으면 그 끝 조각(`redocu-92` → `92`), 없으면 슬롯 번호.
  *  Claude Code 피어 메시지가 `@redocu-92`로 부르므로 사람이 그 주소를 페인과 맞춰 볼 수 있게 한다.
  *  끝 조각이 다른 슬롯 번호로 읽히면(`-05`인데 슬롯 3) 슬롯 번호를 쓴다 — 두 페인에 같은 번호가 뜬다 (B83).
- *  8 = HARD_MAX_SLOTS (settings.ts — 여기서 가져오면 순환) */
+ *  8 = HARD_MAX_SLOTS (settings.ts — 여기서 가져오면 순환).
+ *  앱이 --name으로 붙인 이름("01 EQMUX", conversation.ts label)은 이미 번호를 앞에 달고 있다 — 슬롯 번호 그대로.
+ *  `-`가 든 페인 이름(`01 my-app`)의 끝 조각이 번호 칸에 뜨지 않게 */
 export function paneNo(s: { slot: number; peerName?: string }): string {
+  if (s.peerName && /^\d{2} /.test(s.peerName)) return slotNo(s.slot);
   const tail = s.peerName?.split("-").pop();
   if (!tail || tail === s.peerName) return slotNo(s.slot);
   const n = /^\d+$/.test(tail) ? Number(tail) : 0;

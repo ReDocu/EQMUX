@@ -658,11 +658,19 @@ fn spawn_pty_session(
     // 상한 (CPU·RAM M8) — 셸이 입력을 읽지 않으면(막힌 파이프) 덩어리가 끝없이 쌓였다.
     // 보내는 쪽(pty_write)은 메인 스레드에서 잠금을 쥐고 있어 막히면 안 되므로 try_send로 넣는다
     let (writer, write_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
+    let write_id = id.clone();
     std::thread::spawn(move || {
         // 막힌 파이프에서 write_all이 블록해도 이 스레드만 선다. ConPTY가 닫히면 쓰기가 실패해 끝난다
         while let Ok(data) = write_rx.recv() {
+            let t = std::time::Instant::now();
             if pipe.write_all(&data).and_then(|_| pipe.flush()).is_err() {
                 break;
+            }
+            // 키가 셸에 닿기까지 2초 넘게 걸렸다 — 그동안 뒤의 키는 대기열에서 기다렸다.
+            // 콘솔이 입력을 안 읽은 것이다(출력이 밀려 conhost가 섰거나 셸이 굳음). 다 차면 pty_write가 버린다
+            let ms = t.elapsed().as_millis();
+            if ms >= 2_000 {
+                diag::write(&format!("PTY-INPUT-STALL session={write_id} {ms}ms bytes={}", data.len()));
             }
         }
     });
@@ -991,6 +999,10 @@ async fn pty_spawn(
                 b.env("EQMUX_SESSION", &id);
                 b.env("EQMUX_TOKEN", &token);
                 b.env("EQMUX_TERMINAL", "eqmux");
+                // 셸에서 손으로 띄운 claude의 이름 (write_claude_shim이 --name으로) — 셸을 띄울 때의 페인 이름이다
+                if let Some(n) = ipc::claude_name(&id) {
+                    b.env("EQMUX_TITLE", n);
+                }
                 claude_fullscreen_env(&mut b);
                 // 세션별 포트 범위 (§4, W6) — 사람이 쓰는 서버 셸(#server@)은 받지 않는다
                 if !id.starts_with("#server@") {
@@ -1621,6 +1633,8 @@ fn agent_spawn_inner(
         Path::new(rf).file_name().map(|f| format!(".eqmux/roles/{}", f.to_string_lossy()))
     });
     let mut sys = session_prompt(role_rel.as_deref());
+    sys.push('\n');
+    sys.push_str(&reply_language_rule(&setting_str(&app, "language").unwrap_or_default()));
     // 새로 시작 (요약 이월, 토큰 #6) — 이전 대화를 잇지 않고, 마지막 한 줄 요약만 자료로 얹는다.
     // 첫 프롬프트로 넣지 않는다: 그러면 사람이 아무것도 치기 전에 턴이 돈다 (자동 실행 없음)
     if let Some(recap) = carry {
@@ -1642,6 +1656,12 @@ fn agent_spawn_inner(
     } else {
         args.push("--append-system-prompt".into());
         args.push(sys);
+        // @ 목록에 보일 이름 = 페인 헤더 이름 "01 EQMUX" (ipc::claude_name). 띄울 때의 이름이다 —
+        // 그 뒤에 페인 이름을 바꾸면 다음에 띄우는 claude부터 따른다
+        if let Some(n) = ipc::claude_name(&id) {
+            args.push("--name".into());
+            args.push(n);
+        }
     }
     // 상태 줄 표시 모드(FR-D-19)의 원본 경로 — settings_save가 쓰는 그 파일 그대로
     let settings_file = app
@@ -1741,6 +1761,24 @@ fn last_recap(app: &AppHandle, workspace: &str, id: &str) -> Option<String> {
         .into_iter()
         .find(|(sid, _, _)| sid == id)
         .map(|(_, text, _)| text)
+}
+
+/// 사람에게 하는 답의 언어 — 앱 설정 `language`(ko·en)를 따른다 (사용자 결정 2026-12-19).
+/// 에이전트끼리 주고받는 메시지는 묶지 않는다. 관리 세션의 안내문과 셸 페인 대리인(claude.cmd · sh)이
+/// 같은 문장을 쓴다 — 그래서 ASCII만 쓴다: cmd는 배치 파일을 콘솔 코드 페이지(949)로 읽어 한글이 깨지고,
+/// cmd·sh 따옴표 안에서 뜻이 바뀌는 글자(% ! ^ & | < > ( ) $ ` " \)도 넣지 않는다
+fn reply_language_rule(lang: &str) -> String {
+    let name = if lang == "en" { "English" } else { "Korean" };
+    format!("Reply to the human user in {name}; messages to other agents such as eqmux send or SendMessage are exempt.")
+}
+
+/// 저장된 설정 파일의 UI 언어 — 기동 초반, 설정 상태를 아직 싣기 전에 쓴다 (B195)
+fn saved_language(root: &Path) -> String {
+    std::fs::read_to_string(root.join("settings.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["language"].as_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 /// 세션 시작 안내문 (Claude `--append-system-prompt` · Codex `developer_instructions` 공통) — 390자 이하 (저장소 경계 규칙으로 360→390).
@@ -2867,8 +2905,15 @@ fn settings_save(
     // 쓰기 실패 뒤에 갱신하면 화면은 '알림 꺼짐'인데 토스트는 계속 오는 상태가 된다.
     // 파일 실패는 그대로 Err로 올려 프런트가 배너로 알린다 (다음 실행에는 반영되지 않는다).
     apply_scrollback_persist(&data);
+    let lang = data["language"].as_str().unwrap_or_default().to_string();
+    let mut lang_changed = false;
     if let Ok(mut v) = settings.0.lock() {
+        lang_changed = v["language"].as_str().unwrap_or_default() != lang;
         *v = data;
+    }
+    // 셸 페인 대리인에 박힌 답 언어를 새 말로 — 다음에 띄우는 claude부터 따른다 (관리 세션은 기동 때 읽는다)
+    if lang_changed {
+        write_hook_settings(&root, &lang);
     }
     #[cfg(target_os = "macos")]
     if let Ok(v) = settings.0.lock() {
@@ -3012,13 +3057,13 @@ fn find_chrome() -> Option<std::path::PathBuf> {
 /// 훅 합성 설정 (D3) — 세션별 `--settings`로만 주입한다. 사용자의 ~/.claude/settings.json과
 /// repo .claude/는 절대 수정하지 않는다 (FR-E-70). 커맨드는 PATH의 eqmux를 부른다
 /// (claude_builders가 앱 폴더를 PATH 앞에 붙인다). 매 기동 때 다시 써서 형식을 앱이 소유한다.
-fn write_hook_settings(root: &Path) {
+fn write_hook_settings(root: &Path, lang: &str) {
     let guard = serde_json::json!({
         // 읽기 도구(Read·Grep·Glob)는 걸지 않는다 — 밖은 읽기만 된다 (사용자 결정 2026-11-21)
         "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
         "hooks": [{ "type": "command", "command": "eqmux _guard", "timeout": 5 }]
     });
-    write_claude_shim(root, &guard);
+    write_claude_shim(root, &guard, lang);
     let hook = |event: &str| {
         serde_json::json!([{ "hooks": [{ "type": "command", "command": format!("eqmux _hook {event}"), "timeout": 5 }] }])
     };
@@ -3063,9 +3108,13 @@ fn write_hook_settings(root: &Path) {
 /// repo .claude/는 건드리지 않는다. Windows는 cmd·pwsh용 claude.cmd와 Git Bash용 sh를 함께 둔다.
 /// 대리인 안에는 절대 경로가 없다 — 자기 위치(`%~dp0` · `$0`) 기준으로 `../guard-settings.json`을 찾는다.
 /// 앱데이터 폴더가 옮겨지거나 다른 PC로 복사돼도 그대로 돈다.
-// ponytail: 사람이 `--settings`를 따로 주면 둘 중 무엇이 이기는지는 Claude Code가 정한다
-fn write_claude_shim(root: &Path, guard: &serde_json::Value) {
+// 페인 이름(EQMUX_TITLE, pty_spawn)은 `--name`으로 넘긴다 — Claude가 대화 주제로 지은 이름 대신 @ 목록에 "01 EQMUX"가 보인다.
+// 사람이 준 인자(%* · "$@")가 뒤에 오므로 사람이 --name을 따로 주면 그쪽이 이긴다
+// ponytail: 사람이 `--settings`·`--append-system-prompt`를 따로 주면 둘 중 무엇이 이기는지는 Claude Code가 정한다
+// (답 언어 문장이 빠질 수 있다). 겹치는 일이 잦으면 settings의 `language` 키로 옮긴다 — 다만 그쪽 문장은 팀 메시지까지 묶는다
+fn write_claude_shim(root: &Path, guard: &serde_json::Value, lang: &str) {
     let dir = root.join("shim");
+    let rule = reply_language_rule(lang);
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(
         root.join("guard-settings.json"),
@@ -3098,7 +3147,9 @@ fn write_claude_shim(root: &Path, guard: &serde_json::Value) {
             r#"set "EQMUX_REPO=%CD:\=/%""#,
             "popd",
             ":run",
-            r#"claude --settings "%~dp0..\guard-settings.json" %*"#,
+            r#"set "NAMEARG=""#,
+            r#"if defined EQMUX_TITLE set NAMEARG=--name "%EQMUX_TITLE%""#,
+            &format!(r#"claude --settings "%~dp0..\guard-settings.json" --append-system-prompt "{rule}" %NAMEARG% %*"#),
             "",
         ]
         .join("\r\n"),
@@ -3108,13 +3159,16 @@ fn write_claude_shim(root: &Path, guard: &serde_json::Value) {
     let sh = dir.join("claude");
     let _ = std::fs::write(
         &sh,
-        "#!/bin/sh\nself=$(cd \"$(dirname \"$0\")\" && pwd)\n\
+        format!(
+            "{}[ -n \"$EQMUX_TITLE\" ] && set -- --name \"$EQMUX_TITLE\" \"$@\"\n\
+             exec claude --settings \"$self/../guard-settings.json\" --append-system-prompt \"{rule}\" \"$@\"\n",
+            "#!/bin/sh\nself=$(cd \"$(dirname \"$0\")\" && pwd)\n\
          PATH=$(printf '%s' \"$PATH\" | tr ':' '\\n' | grep -vxF \"$self\" | paste -sd: -)\n\
          case \"$PWD/\" in\n\
          \"${EQMUX_REPO%/}\"/*) ;;\n\
          *) top=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n \"$top\" ] && EQMUX_REPO=$top && export EQMUX_REPO ;;\n\
-         esac\n\
-         exec claude --settings \"$self/../guard-settings.json\" \"$@\"\n",
+         esac\n"
+        ),
     );
     #[cfg(unix)]
     {
@@ -3441,11 +3495,7 @@ pub fn run() {
                     .title("EQMUX")
                     .body({
                         // 설정은 아래에서 읽는다 — 여기서는 파일에서 언어만 본다 (B195)
-                        let en = std::fs::read_to_string(root.join("settings.json"))
-                            .ok()
-                            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                            .is_some_and(|v| v["language"] == "en");
-                        if en {
+                        if saved_language(&root) == "en" {
                             format!("Restored {restored} missing workspace registration(s) from backup")
                         } else {
                             format!("사라진 워크스페이스 등록 {restored}개를 백업에서 되살렸습니다")
@@ -3454,7 +3504,7 @@ pub fn run() {
                     .show();
             }
             library::seed(&root); // 역할 라이브러리 시드 (FR-E-27) — 디렉터리가 없을 때만
-            write_hook_settings(&root); // --settings 주입용 훅 합성 파일 (D3)
+            write_hook_settings(&root, &saved_language(&root)); // --settings 주입용 훅 합성 파일 (D3)
             // 비정상 종료 감지 (FR-C-35) — 표식이 남아 있으면 직전 실행이 크래시였다.
             // 정상 종료는 app_exit 끝에서 표식을 지운다.
             let dirty = root.join("running.flag").exists();
@@ -3922,7 +3972,7 @@ mod tests {
     #[test]
     fn hook_settings_allow_only_team_commands() {
         let root = std::env::temp_dir().join(format!("eqmux-allow-{}", workspace::now_ms()));
-        super::write_hook_settings(&root);
+        super::write_hook_settings(&root, "en");
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(root.join("hook-settings.json")).unwrap()).unwrap();
         let allow: Vec<&str> = v["permissions"]["allow"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
@@ -3947,6 +3997,9 @@ mod tests {
         let sh = std::fs::read_to_string(root.join("shim").join("claude")).unwrap();
         assert!(sh.contains("$self/../guard-settings.json") && !sh.contains(&root_s), "{sh}");
         assert!(sh.contains("git rev-parse --show-toplevel") && sh.contains("${EQMUX_REPO%/}"), "U221 — cd한 저장소를 따른다: {sh}");
+        // 답 언어 — 앱 설정이 영어면 영어로. 손으로 띄운 claude에도 실린다
+        assert!(sh.contains(r#"--append-system-prompt "Reply to the human user in English;"#), "{sh}");
+        assert!(sh.contains(r#"set -- --name "$EQMUX_TITLE" "$@""#), "페인 이름을 @ 목록 이름으로: {sh}");
         // 셸 시작 파일 (B343) — 사용자 파일을 읽고 끝에 shim을 맨 앞으로. 절대 경로 없음
         #[cfg(unix)]
         {
@@ -3981,6 +4034,8 @@ mod tests {
             let cmd = std::fs::read_to_string(root.join("shim").join("claude.cmd")).unwrap();
             assert!(cmd.contains(r"%~dp0..\guard-settings.json") && !cmd.contains(&root_s), "{cmd}");
             assert!(cmd.contains("--show-cdup") && cmd.contains(r#"set "EQMUX_REPO=%CD:\=/%""#), "U221 — cd한 저장소를 따른다: {cmd}");
+            assert!(cmd.contains(r#"--append-system-prompt "Reply to the human user in English;"#), "{cmd}");
+            assert!(cmd.contains(r#"set NAMEARG=--name "%EQMUX_TITLE%""#) && cmd.contains("%NAMEARG% %*"), "{cmd}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4136,5 +4191,18 @@ mod tests {
         // 저장소 검색 0건(릴리즈 체크리스트)을 지키려고 글자를 나눠 쓴다
         assert!(!full.to_lowercase().contains(concat!("w", "mux")));
         assert!(!session_prompt(None).contains("역할 파일"));
+    }
+
+    /// 답 언어 문장 — 설정이 en일 때만 영어, 나머지(ko·빈 값)는 한국어. 셸 대리인에 그대로 실리므로 ASCII,
+    /// cmd·sh 따옴표 안에서 뜻이 바뀌는 글자가 없어야 한다
+    #[test]
+    fn reply_language_rule_is_shim_safe() {
+        assert!(super::reply_language_rule("en").contains("in English;"));
+        for lang in ["ko", ""] {
+            assert!(super::reply_language_rule(lang).contains("in Korean;"));
+        }
+        let r = super::reply_language_rule("ko");
+        assert!(r.is_ascii() && !r.contains(['%', '!', '^', '&', '|', '<', '>', '(', ')', '$', '`', '"', '\\']), "{r}");
+        assert!(r.contains("other agents"), "에이전트끼리의 메시지는 묶지 않는다");
     }
 }

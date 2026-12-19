@@ -169,12 +169,14 @@ pub fn note_window_event(app: &AppHandle, kind: &str) -> bool {
 }
 
 // ── 웹뷰 생사 (BR-18) ────────────────────────────────────────────────────
-// 프런트가 10초마다 살아 있다고 알린다. 끊기면 그 사실을 진단 로그에 남긴다 — 웹뷰가 죽거나
+// 프런트가 2초마다 살아 있다고 알린다. 끊기면 그 사실을 진단 로그에 남긴다 — 웹뷰가 죽거나
 // 굳어도 Rust 쪽에는 흔적이 없던 자리다. 숨은 창은 WebView2가 타이머를 분당 1회까지 죄므로
 // 따로 넉넉한 한도를 둔다 (오탐 방지). 판정만 하고 복구는 하지 않는다 (위 원칙과 같다).
+// 30초 끊김(SILENT)에 못 미치는 10초 이상 멈춤도 돌아온 박동에서 남긴다 — 그동안 키 입력이 안 먹는다.
 
 const ALIVE_LIMIT_MS: u128 = 30_000;
 const ALIVE_LIMIT_HIDDEN_MS: u128 = 180_000;
+const STALL_MS: u128 = 10_000;
 
 struct Beat {
     at_ms: u128,
@@ -194,13 +196,27 @@ fn overdue(b: &Beat, now: u128) -> bool {
     now.saturating_sub(b.at_ms) > limit
 }
 
-/// 프런트 하트비트 — 끊겼다 돌아온 것이면 그 길이를 남긴다
+/// 직전 박동 뒤로 10초 넘게 비었다가 이제 왔나 (SILENT로 이미 남긴 것·숨은 창의 스로틀은 빼고)
+fn stalled(prev: &Beat, now: u128, hidden: bool) -> bool {
+    !prev.silent && !prev.hidden && !hidden && now.saturating_sub(prev.at_ms) >= STALL_MS
+}
+
+/// 프런트 하트비트 — 끊겼다 돌아온 것이면 그 길이를 남긴다.
+/// `late`는 프런트 타이머가 제때보다 늦게 돈 만큼이다. 빈 시간(gap)과 비교해 어디가 멈췄는지 가른다:
+/// jsLate ≈ gap이면 화면(웹뷰 JS)이 굳었다 — 절전에서 깨어난 것도 이렇게 보인다.
+/// jsLate ≈ 0이면 화면은 제때 보냈는데 앱 메인 스레드가 받지 못했다 (이 커맨드는 메인 스레드에서 돈다)
 #[tauri::command]
-pub fn diag_alive(hidden: bool) {
+pub fn diag_alive(hidden: bool, late: Option<u64>) {
     let now = now_ms();
+    let late = late.unwrap_or(0);
     let mut guard = BEAT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(b) = guard.as_ref().filter(|b| b.silent) {
-        write(&format!("WEBVIEW-BACK silent {}ms hidden={hidden}", now.saturating_sub(b.at_ms)));
+    if let Some(b) = guard.as_ref() {
+        let gap = now.saturating_sub(b.at_ms);
+        if b.silent {
+            write(&format!("WEBVIEW-BACK silent {gap}ms jsLate={late}ms hidden={hidden}"));
+        } else if stalled(b, now, hidden) {
+            write(&format!("WEBVIEW-STALL {gap}ms jsLate={late}ms"));
+        }
     }
     *guard = Some(Beat { at_ms: now, hidden, silent: false });
 }
@@ -596,5 +612,12 @@ mod tests {
         assert!(overdue(&shown, 1_001 + ALIVE_LIMIT_MS));
         assert!(!overdue(&hidden, 1_001 + ALIVE_LIMIT_MS), "숨은 창의 타이머 스로틀은 끊김이 아니다");
         assert!(overdue(&hidden, 1_001 + ALIVE_LIMIT_HIDDEN_MS));
+        // 10초 이상 멈춤 — 보이는 창에서만, SILENT로 이미 남긴 것은 다시 세지 않는다
+        assert!(!stalled(&shown, 999 + STALL_MS, false));
+        assert!(stalled(&shown, 1_000 + STALL_MS, false));
+        assert!(!stalled(&shown, 1_000 + STALL_MS, true), "숨으면서 온 박동은 스로틀일 수 있다");
+        assert!(!stalled(&hidden, 1_000 + STALL_MS, false));
+        let silent = Beat { at_ms: 1_000, hidden: false, silent: true };
+        assert!(!stalled(&silent, 1_000 + ALIVE_LIMIT_MS, false));
     }
 }

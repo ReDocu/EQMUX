@@ -728,11 +728,28 @@ pub struct DirEntry {
     /// 손으로 띄운 에이전트 이름 (agentscan) — 상태가 shell인데 이것이 있으면 자동 주입하지 않는다
     #[serde(default)]
     pub agent: String,
+    /// 페인 헤더에 보이는 이름 "01 EQMUX" — Claude 세션 이름으로 쓴다 (conversation.ts가 헤더와 같은 규칙으로 만든다)
+    #[serde(default)]
+    pub label: String,
 }
 
 /// 세션 표시 이름 — 디렉터리(C4)의 세션 이름. 알림 제목 등 Rust가 사람에게 이름을 보일 때 쓴다
 pub fn session_name(session: &str) -> Option<String> {
     DIRECTORY.lock().ok()?.iter().find(|e| e.session == session).map(|e| e.name.clone())
+}
+
+/// Claude 세션 이름 — 페인 헤더에 보이는 그대로 "01 EQMUX". Claude Code는 대화 주제로 세션 이름을 지어
+/// 바꾸므로(`@` 목록에 "서버 관리 명령어…") 어느 페인인지 알 수 없었다 (사용자 결정 2026-12-19).
+/// claude를 띄울 때 `--name`으로 싣는다 — 훅의 sessionTitle은 대화 제목만 바꾸고 `@` 목록 이름은
+/// 그대로였다 (2.1.353 실측). cmd 대리인이 따옴표로 감싸 넘기므로 `"`와 제어 문자는 뺀다
+pub fn claude_name(session: &str) -> Option<String> {
+    let label = DIRECTORY.lock().ok()?.iter().find(|e| e.session == session)?.label.clone();
+    clean_claude_name(&label)
+}
+
+fn clean_claude_name(label: &str) -> Option<String> {
+    let name: String = label.chars().filter(|c| *c != '"' && !c.is_control()).collect();
+    Some(name.trim().to_string()).filter(|n| !n.is_empty())
 }
 
 // ponytail: 전역 잠금 하나 — 세션 수십 개라 충분하다
@@ -1118,6 +1135,16 @@ mod tests {
         assert!(n[2].1.contains("모두 끝났다"));
         assert!(dependents_notice(&ms, "없는임무", false).is_empty());
         assert!(dependents_notice(&ms, "api", true)[2].1.contains("all prerequisites"));
+    }
+
+
+    /// Claude 세션 이름 — 헤더 이름 그대로, cmd 따옴표를 깨는 `"`·제어 문자만 뺀다. 빈 이름은 싣지 않는다
+    #[test]
+    fn claude_name_is_the_header_label() {
+        assert_eq!(clean_claude_name("01 EQMUX").as_deref(), Some("01 EQMUX"));
+        assert_eq!(clean_claude_name("02 서버&관리!").as_deref(), Some("02 서버&관리!"), "한글·기호는 그대로");
+        assert_eq!(clean_claude_name("03 a\"b\tc\n").as_deref(), Some("03 abc"));
+        assert_eq!(clean_claude_name(" \" "), None);
     }
 
     fn e(session: &str, ws: &str, project: &str, name: &str) -> DirEntry {
