@@ -1,5 +1,5 @@
 // 명령 기록 (FR-C-26) — 셸 통합(OSC 133)이 알린 명령문 · 종료 코드 · 시각. 원천은 세션 DB의 command 테이블.
-// zsh 페인만 표식을 낸다 — 다른 셸의 세션은 늘 빈 목록이다
+// zsh · PowerShell(7 · 5.1) 페인만 표식을 낸다 — 다른 셸의 세션은 늘 빈 목록이다
 import { invoke } from "@tauri-apps/api/core";
 import { isTauri } from "./pty";
 

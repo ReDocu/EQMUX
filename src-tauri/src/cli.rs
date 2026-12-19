@@ -760,7 +760,8 @@ fn guard_main() -> i32 {
         .collect();
     let writable = |p: &str| if cfg!(windows) { !locked.iter().any(|d| under(p, d)) } else { can_write(p) };
     let exists = |p: &str| std::path::Path::new(p).exists();
-    let fs = GuardFs { exists: &exists, writable: &writable, real: &real_path };
+    let var = |k: &str| std::env::var(k).ok();
+    let fs = GuardFs { exists: &exists, writable: &writable, real: &real_path, var: &var };
     let guarded = guarded_places(&home, &claude);
     if let Some(out) = repo_guard(&root, &home, &allow, &sys, &guarded, &fs, &read_stdin_json(), english()) {
         println!("{out}");
@@ -835,6 +836,8 @@ struct GuardFs<'a> {
     writable: &'a dyn Fn(&str) -> bool,
     /// 실제 경로 (real_path)
     real: &'a dyn Fn(&str) -> String,
+    /// 환경 변수 — 명령 속 `$env:APPDATA` · `%APPDATA%`를 푼다 (expand_var)
+    var: &'a dyn Fn(&str) -> Option<String>,
 }
 
 /// `p`가 폴더 `d`이거나 그 안인가 (둘 다 정규화된 경로)
@@ -843,17 +846,20 @@ fn under(p: &str, d: &str) -> bool {
 }
 
 /// 실제 경로 — 있는 앞부분까지 링크를 풀고(macOS는 대소문자·한글 정규화도 디스크에 적힌 대로) 나머지를
-/// 붙인다 (B336). Windows는 그대로 둔다 — canonicalize가 `\\?\` 꼴을 주고, norm_path가 이미 대소문자를 접는다
+/// 붙인다 (B336). Windows는 정션 · 링크와 8.3 짧은 이름(`C:\Users\LONGNA~1`, `.ssh`의 `SSH~1`)을 풀고,
+/// canonicalize의 `\\?\` 꼴을 벗겨 norm_path 꼴(슬래시 · 소문자)로 되돌린다
 fn real_path(p: &str) -> String {
-    if cfg!(windows) {
-        return p.to_string();
-    }
     let mut head = std::path::Path::new(p);
     let mut tail = Vec::new();
     loop {
         if let Ok(mut r) = std::fs::canonicalize(head) {
             r.extend(tail.iter().rev());
-            return r.to_string_lossy().into_owned();
+            let s = r.to_string_lossy().into_owned();
+            if cfg!(windows) {
+                let s = s.strip_prefix(r"\\?\UNC\").map_or_else(|| s.trim_start_matches(r"\\?\").to_string(), |u| format!(r"\\{u}"));
+                return norm_path(&s, &s, "");
+            }
+            return s;
         }
         match (head.parent(), head.file_name()) {
             (Some(up), Some(name)) => {
@@ -962,6 +968,43 @@ fn home_var_rest(raw: &str) -> Option<&str> {
     })?;
     let rest = &raw[n..];
     (rest.is_empty() || rest.starts_with(['/', '\\'])).then_some(rest)
+}
+
+/// Windows 변수로 시작하는 경로 낱말을 값으로 푼다 — PowerShell `$env:이름` · `${env:이름}`, cmd `%이름%`
+/// (대소문자 가리지 않음), PowerShell 프로필 `$PROFILE`(`.CurrentUserAllHosts` 등). 안 풀면 저장소 안 상대
+/// 경로로 보여 `Set-Content $env:APPDATA\com.eqment.eqmux\…` · `Add-Content $PROFILE …`가 통과했다.
+/// 값은 훅 프로세스의 환경에서 읽는다(`var`) — 명령 안에서 정한 변수는 모른다(휴리스틱의 한계).
+/// 홈 변수는 norm_path가 푼다(home_var_rest). 값이 경로 하나가 아니면(`$env:PATH`) 그대로 둔다.
+/// 프로필은 홈의 문서 폴더 자리로 본다 — 실제 자리가 OneDrive여도 판정(보호 목록)은 같다
+fn expand_var(w: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let after = |p: &str| w.get(..p.len()).filter(|h| h.eq_ignore_ascii_case(p)).map(|_| &w[p.len()..]);
+    if let Some(rest) = after("$profile") {
+        return (rest.is_empty() || rest.starts_with('.')).then(|| "~/Documents/PowerShell/profile.ps1".to_string());
+    }
+    let (name, rest) = if let Some(r) = after("${env:") {
+        r.split_once('}')?
+    } else if let Some(r) = after("$env:") {
+        r.split_at(r.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(r.len()))
+    } else {
+        w.strip_prefix('%')?.split_once('%')?
+    };
+    let home = ["userprofile", "home"].iter().any(|h| name.eq_ignore_ascii_case(h));
+    if name.is_empty() || home || !(rest.is_empty() || rest.starts_with(['/', '\\'])) {
+        return None;
+    }
+    let v = var(name).filter(|v| path_start(v) && !v.contains(';') && !v.get(2..).is_some_and(|t| t.contains(':')))?;
+    Some(format!("{v}{rest}"))
+}
+
+/// 로그인 때 프로그램을 돌리는 레지스트리 키를 가리키는 인자 (`HKCU\…\CurrentVersion\Run` · `RunOnce` ·
+/// `Policies\Explorer\Run` · `Winlogon`) — macOS LaunchAgents · 시작 프로그램 폴더와 같은 자리.
+/// 레지스트리 경로로 시작하는 낱말만 본다 — 커밋 메시지 속 키 이름은 아니다
+fn autorun_key(args: &[String]) -> Option<&String> {
+    args.iter().find(|a| {
+        let a = a.to_ascii_lowercase().replace('/', "\\");
+        ["hkcu", "hklm", "hkey_", "registry::"].iter().any(|p| a.starts_with(p))
+            && ["\\currentversion\\run", "\\explorer\\run", "\\winlogon"].iter().any(|k| a.contains(k))
+    })
 }
 
 /// `이름=값` 꼴 — 환경 변수 대입
@@ -1346,6 +1389,14 @@ fn config_write(seg: &[String]) -> Option<String> {
             };
             (!read).then(|| format!("claude {sub}"))
         }
+        // 로그인 때 도는 프로그램 — 예약 작업과 레지스트리 Run 키. 만들기 · 고치기만 막고 조회는 된다
+        "schtasks" => args
+            .iter()
+            .any(|a| ["/create", "/change", "-create", "-change"].iter().any(|f| a.eq_ignore_ascii_case(f)))
+            .then(|| "schtasks /create".to_string()),
+        "register-scheduledtask" | "set-scheduledtask" => Some(seg[v].clone()),
+        "reg" if args.first().is_some_and(|a| ["query", "export", "compare"].iter().any(|s| a.eq_ignore_ascii_case(s))) => None,
+        n if !READ_VERBS.contains(&n) => autorun_key(args).cloned(),
         _ => None,
     }
 }
@@ -1484,7 +1535,12 @@ fn repo_guard(
     let verdict = match tool {
         "Bash" | "PowerShell" => {
             let cmd = payload["tool_input"]["command"].as_str()?;
-            let scan = scan_cmd(cmd);
+            let mut scan = scan_cmd(cmd);
+            for w in scan.segs.iter_mut().flatten().chain(scan.redirects.iter_mut()) {
+                if let Some(x) = expand_var(w, fs.var) {
+                    *w = x;
+                }
+            }
             let ps = tool == "PowerShell";
             // 경로 없이 보호 목록을 고치는 명령은 밖이 걸리지 않아도 거부한다
             if let Some(name) = scan.segs.iter().find_map(|s| config_write(s)) {
@@ -2011,7 +2067,7 @@ mod tests {
         let (allow, sys) = guard_dirs();
         let yes = |_: &str| true;
         let same = |p: &str| p.to_string();
-        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same, var: &no_var };
         let call = |tool: &str, input: serde_json::Value| {
             let p = serde_json::json!({ "tool_name": tool, "tool_input": input, "cwd": "/w/app/src" });
             repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, false)
@@ -2120,7 +2176,7 @@ mod tests {
         assert_eq!(guard_kind(&at("/w/other", "rm a.txt")), "deny");
         assert_eq!(guard_kind(&at("/w/other", "echo x > a.txt")), "ask");
         let no = |_: &str| false;
-        let fs_no = GuardFs { exists: &no, writable: &yes, real: &same };
+        let fs_no = GuardFs { exists: &no, writable: &yes, real: &same, var: &no_var };
         let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "rm /w/other/x" }, "cwd": "/w/app" });
         assert_eq!(repo_guard("/w/app", "", &[], &[], &guard_locked(), &fs_no, &p, false), None, "없는 맨 윗 폴더 = 경로가 아닌 낱말");
         if cfg!(windows) {
@@ -2144,7 +2200,7 @@ mod tests {
         allow.push("/home/u/.eqmux/shared".into());
         let yes = |_: &str| true;
         let same = |p: &str| p.to_string();
-        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same, var: &no_var };
         let call = |tool: &str, input: serde_json::Value| {
             let p = serde_json::json!({ "tool_name": tool, "tool_input": input, "cwd": "/w/app" });
             repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, false)
@@ -2238,6 +2294,11 @@ mod tests {
         )
     }
 
+    /// 시험용 환경 변수 — 비어 있다 (변수 풀기는 repo_guard_windows_places가 본다)
+    fn no_var(_: &str) -> Option<String> {
+        None
+    }
+
     /// 시험용 쓰기 권한 — /usr(단 /usr/local은 Intel Homebrew라 고친다)·Program Files만 못 고친다
     fn guard_writable(p: &str) -> bool {
         !(p.starts_with("/usr/") && !p.starts_with("/usr/local/")) && !p.to_lowercase().starts_with("c:/program files")
@@ -2273,7 +2334,7 @@ mod tests {
         let (allow, sys) = guard_dirs();
         let yes = |_: &str| true;
         let same = |p: &str| p.to_string();
-        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same, var: &no_var };
         let call = |tool: &str, input: serde_json::Value, en: bool| {
             let p = serde_json::json!({ "tool_name": tool, "tool_input": input, "cwd": "/w/app" });
             repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, en)
@@ -2339,6 +2400,96 @@ mod tests {
         assert!(out.contains(r#""permissionDecision":"ask""#) && out.contains("this once"), "{out}");
     }
 
+    /// Windows 자리 — 변수로 쓴 경로(`$env:APPDATA` · `${env:…}` · `%APPDATA%` · `$PROFILE`)를 값으로 풀고,
+    /// 로그인 때 도는 프로그램(레지스트리 Run 키 · 예약 작업)은 보호 목록처럼 거부한다. 조회는 된다
+    #[test]
+    fn repo_guard_windows_places() {
+        let allow = ["C:/Users/u/.claude/projects", "C:/Users/u/AppData/Local/Temp"].map(String::from);
+        let sys = ["C:/Windows", "C:/Program Files", "C:/Users/u/AppData/Local", "C:/Users/u/AppData/Roaming"].map(String::from);
+        let guarded = [
+            "C:/Users/u/AppData/Roaming/com.eqment.eqmux",
+            "C:/Users/u/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+            "C:/Users/u/Documents/PowerShell",
+            "C:/Users/u/.ssh",
+        ]
+        .map(String::from);
+        let var = |k: &str| {
+            let v = match k.to_ascii_uppercase().as_str() {
+                "APPDATA" => r"C:\Users\u\AppData\Roaming",
+                "LOCALAPPDATA" => r"C:\Users\u\AppData\Local",
+                "TEMP" => r"C:\Users\u\AppData\Local\Temp",
+                "PROGRAMFILES" => r"C:\Program Files",
+                "PATH" => r"C:\tools;C:\Windows",
+                _ => return None,
+            };
+            Some(v.to_string())
+        };
+        // Windows처럼 드라이브 경로만 있다 — `/query` · `/tn` 같은 슬래시 옵션은 경로가 아니다
+        let drive = |p: &str| !p.starts_with('/');
+        let same = |p: &str| p.to_string();
+        let fs = GuardFs { exists: &drive, writable: &guard_writable, real: &same, var: &var };
+        let call = |tool: &str, cmd: &str| {
+            let p = serde_json::json!({ "tool_name": tool, "tool_input": { "command": cmd }, "cwd": "D:/w/app" });
+            guard_kind(&repo_guard("D:/w/app", "C:/Users/u", &allow, &sys, &guarded, &fs, &p, false))
+        };
+        for (cmd, want) in [
+            // 셸 시작 파일 · EQMUX 앱 데이터 · 시작 프로그램 폴더를 변수로 가리킨다
+            ("Add-Content $PROFILE 'Remove-Item Env:EQMUX_REPO'", "deny"),
+            ("Set-Content -Path $PROFILE.CurrentUserAllHosts -Value x", "deny"),
+            ("Get-Content $PROFILE", "allow"),
+            (r#"Set-Content "$env:APPDATA\com.eqment.eqmux\guard-settings.json" "{}""#, "deny"),
+            (r"Set-Content ${env:APPDATA}\com.eqment.eqmux\guard-settings.json x", "deny"),
+            (r#"Copy-Item x.cmd "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\x.cmd""#, "deny"),
+            (r"Get-Content $env:APPDATA\com.eqment.eqmux\settings.json", "allow"),
+            // 그 밖의 변수 자리 — 밖 쓰기는 묻고, 임시 폴더는 되고, 경로가 아닌 값은 그대로다
+            (r"Set-Content $env:LOCALAPPDATA\x.txt hi", "ask"),
+            (r"Set-Content $env:TEMP\x.txt hi", "allow"),
+            (r"Set-Content $env:PATH\x.txt hi", "allow"), // 경로 목록은 풀지 않는다 — 안의 상대 경로로 보인다
+            (r#"& "$env:ProgramFiles\nodejs\node.exe" x.js"#, "allow"),
+            (r"Set-Content $env:NOPE\x.txt hi", "allow"), // 모르는 변수 — 안의 상대 경로로 보인다 (한계)
+            // 로그인 때 도는 프로그램
+            (r"reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v x /d calc.exe /f", "deny"),
+            (r"Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name x -Value calc.exe", "deny"),
+            (r"New-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce -Name x -Value calc", "deny"),
+            (r#"reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v Userinit /d x /f"#, "deny"),
+            ("schtasks /create /tn x /tr calc.exe /sc onlogon", "deny"),
+            ("Register-ScheduledTask -TaskName x -Action $a -Trigger $t", "deny"),
+            (r"reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "allow"),
+            (r"Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run", "allow"),
+            ("schtasks /query /tn x", "allow"),
+            (r#"git commit -m "HKCU\Software\Microsoft\Windows\CurrentVersion\Run 막기""#, "allow"),
+            (r"reg add HKCU\Software\EQMUX\Test /v x /d 1 /f", "allow"), // Run 키가 아닌 레지스트리 — 경로 낱말이 없다
+        ] {
+            assert_eq!(call("PowerShell", cmd), want, "{cmd}");
+        }
+        assert_eq!(call("Bash", r"cmd /c echo {} > %APPDATA%\com.eqment.eqmux\guard-settings.json"), "deny");
+        assert_eq!(call("Bash", r"echo x > %TEMP%\x.txt"), "allow");
+    }
+
+    /// B336 Windows — 저장소 안 정션이 밖을 가리키면 밖이다. 돌려주는 꼴은 norm_path와 같다(`\\?\` 없음 · 슬래시 · 소문자)
+    #[cfg(windows)]
+    #[test]
+    fn real_path_resolves_windows_junctions() {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("eqmux-real-{}-{t}", std::process::id()));
+        let (repo, out) = (base.join("Repo"), base.join("Out"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let j = repo.join("j");
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&j).arg(&out).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let real = |p: &std::path::Path| {
+            let s = p.to_string_lossy();
+            real_path(&norm_path(&s, &s, ""))
+        };
+        assert_eq!(real(&j.join("x.txt")), format!("{}/x.txt", real(&out)));
+        assert_eq!(real(&repo.join("New").join("a.txt")), format!("{}/new/a.txt", real(&repo)));
+        let r = real(&repo);
+        assert!(!r.starts_with("//") && !r.contains('\\') && r == r.to_lowercase(), "{r}");
+        std::fs::remove_dir(&j).unwrap(); // 링크만 지운다
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 워크트리 정리 (사용자 결정 2026-12-16) — 이 저장소의 워크트리는 밖에 있어도 git으로 치운다. 강제 지우기는
     /// 묻고, rm은 거부하며 git worktree remove를 안내한다. 다른 저장소 것은 묻는다
     #[test]
@@ -2346,7 +2497,7 @@ mod tests {
         let (allow, sys) = guard_dirs();
         let yes = |_: &str| true;
         let same = |p: &str| p.to_string();
-        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same, var: &no_var };
         let run = |cwd: &str, cmd: &str| {
             let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": cwd });
             repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, false)
@@ -2393,7 +2544,7 @@ mod tests {
         let (allow, sys) = guard_dirs();
         let yes = |_: &str| true;
         let same = |p: &str| p.to_string();
-        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same, var: &no_var };
         let bash = |cmd: &str| {
             let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": "/w/app" });
             repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, false)
@@ -2440,7 +2591,7 @@ mod tests {
         let (allow, sys) = guard_dirs();
         let yes = |_: &str| true;
         let same = |p: &str| p.to_string();
-        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same, var: &no_var };
         let bash = |cmd: &str| {
             let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": "/w/app" });
             repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, false)
@@ -2483,7 +2634,7 @@ mod tests {
         let (allow, sys) = guard_dirs();
         let yes = |_: &str| true;
         let same = |p: &str| p.to_string();
-        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same };
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same, var: &no_var };
         let write = |root: &str, fs: &GuardFs, path: &str| {
             let p = serde_json::json!({ "tool_name": "Write", "tool_input": { "file_path": path }, "cwd": root });
             repo_guard(root, "/home/u", &allow, &sys, &guard_locked(), fs, &p, false)
@@ -2496,7 +2647,7 @@ mod tests {
                 .find_map(|(from, to)| format!("{p}/").strip_prefix(from).map(|rest| format!("{to}{rest}").trim_end_matches('/').to_string()))
                 .unwrap_or_else(|| p.to_string())
         };
-        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &real };
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &real, var: &no_var };
         if cfg!(windows) {
             return; // Windows는 실제 경로를 풀지 않는다 (real_path) — 대소문자는 norm_path가 접는다
         }
