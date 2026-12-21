@@ -13,3 +13,9 @@ test("창 닫기 — 기본은 tray, quit만 그대로 받는다 (W1 트레이)"
   expect(sanitize({ closeAction: "quit" }).closeAction).toBe("quit");
   expect(sanitize({ closeAction: "x" as never }).closeAction).toBe("tray");
 });
+
+test("같이 써도 되는 폴더 — 글자만, 앞뒤 공백 떼고, 빈 칸 · 중복은 버린다", () => {
+  expect(sanitize({}).boundaryAllow).toEqual([]);
+  expect(sanitize({ boundaryAllow: [" D:/flutter ", "", "D:/flutter", 3 as never, "D:/x"] }).boundaryAllow).toEqual(["D:/flutter", "D:/x"]);
+  expect(sanitize({ boundaryAllow: "D:/x" as never }).boundaryAllow).toEqual([]);
+});

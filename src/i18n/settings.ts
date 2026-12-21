@@ -1,6 +1,14 @@
 // 설정 화면 사전 (Settings.tsx)
 export const dict: Record<string, string> = {
   "저장 실패 — 다음 실행에 반영되지 않습니다": "Save failed — this will not apply on the next run",
+  // 같이 써도 되는 폴더 (저장소 경계)
+  "같이 써도 되는 폴더": "Allowed folders outside the repository",
+  "저장소 밖이지만 에이전트가 묻지 않고 쓰고 실행하는 폴더입니다. 설치한 도구나 함께 보는 옆 폴더를 넣으세요. Claude 설정 · 셸 시작 파일 같은 보호 목록은 여기 넣어도 막습니다.":
+    "Folders outside the repository that agents may write to and run from without asking. Add installed tools or neighboring folders you work with. Protected places such as Claude settings and shell startup files stay blocked even if listed here.",
+  "아직 없습니다 — 저장소 밖은 쓰기 전에 묻습니다": "None yet — writes outside the repository ask first",
+  "빼기": "Remove",
+  "다음 명령부터 바로 적용됩니다 — 세션을 다시 띄우지 않아도 됩니다": "Applies from the next command — no need to restart sessions",
+  "폴더 추가…": "Add folder…",
   "100ms / 200행": "100ms / 200 lines",
   // 헤드
   "settings.json 즉시 저장": "Saved to settings.json instantly",

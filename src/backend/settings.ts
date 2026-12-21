@@ -58,6 +58,9 @@ export interface AppSettings {
   scrollbackPersist: boolean;
   /** 터미널 페인 사이 간격 px — .terminal-grid gap과 분할선(PaneDividers) 위치가 같이 읽는다. 기본 8 */
   paneGap: number;
+  /** 같이 써도 되는 폴더 (저장소 경계 · 사용자 결정 2026-12-21) — 저장소 밖이지만 저장소 안처럼 묻지 않는 폴더.
+   *  `eqmux _guard`(Rust cli.rs boundary_allow)가 이 키를 매 호출 읽는다. 보호 목록(Claude 설정 · 셸 시작 파일 …)은 그대로 막는다 */
+  boundaryAllow: string[];
 }
 
 /** 페인 간격 옵션 — 설정 화면·검증이 공유한다 */
@@ -100,6 +103,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   dailyBudgetUsd: 0, // 기본 꺼짐 — 구독 요금제에는 금액보다 한도(F1)가 뜻이 있다
   scrollbackPersist: true, // 재시작 뒤 이전 출력을 다시 그린다 (FR-C-31)
   paneGap: 8,
+  boundaryAllow: [],
 };
 
 const [settings, setSettings] = createSignal<AppSettings>(DEFAULT_SETTINGS);
@@ -139,6 +143,9 @@ export function sanitize(raw: unknown): AppSettings {
     trayAskOff: v.trayAskOff === true,
     scrollbackPersist: v.scrollbackPersist !== false,
     paneGap: (PANE_GAPS as readonly number[]).includes(v.paneGap as number) ? (v.paneGap as number) : 8,
+    boundaryAllow: Array.isArray(v.boundaryAllow)
+      ? [...new Set(v.boundaryAllow.filter((x): x is string => typeof x === "string").map((x) => x.trim()).filter(Boolean))]
+      : [],
     dailyBudgetUsd: (BUDGET_OPTIONS as readonly number[]).includes(v.dailyBudgetUsd as number) ? (v.dailyBudgetUsd as number) : 0,
     statusLine: (STATUSLINE_MODES as readonly string[]).includes(v.statusLine as string)
       ? (v.statusLine as AppSettings["statusLine"])

@@ -499,10 +499,27 @@ fn statusline_mode() -> String {
 /// 표시 언어 English인가 (U59) — 설정 파일의 language. 세션 PTY에는 EQMUX_SETTINGS_FILE이 있고,
 /// 없으면(사람이 앱 밖 콘솔에서 친 경우) 앱 데이터 폴더의 같은 파일을 본다. 못 읽으면 한국어
 fn english() -> bool {
+    settings_text().is_some_and(|s| is_english(&s))
+}
+
+/// 앱 설정 파일 내용 — 세션 PTY에는 EQMUX_SETTINGS_FILE이 있고, 없으면 앱 데이터 폴더의 같은 파일
+fn settings_text() -> Option<String> {
     let path = std::env::var("EQMUX_SETTINGS_FILE").ok().filter(|p| !p.is_empty()).or_else(|| {
         std::env::var("APPDATA").ok().map(|a| format!("{a}/com.eqment.eqmux/settings.json"))
-    });
-    path.and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|s| is_english(&s))
+    })?;
+    std::fs::read_to_string(path).ok()
+}
+
+/// 같이 써도 되는 폴더 (사용자 결정 2026-12-21) — 설정 › 보안에서 사람이 넣은 폴더. 경계는 저장소 안처럼 본다.
+/// 설정 파일은 앱 데이터라 보호 목록이다 — 에이전트가 스스로 넣지 못한다. 순수 함수
+fn boundary_allow(settings_json: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(settings_json)
+        .ok()
+        .and_then(|v| v["boundaryAllow"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|d| d.as_str().map(str::trim).filter(|d| !d.is_empty()).map(str::to_string))
+        .collect()
 }
 
 fn is_english(settings_json: &str) -> bool {
@@ -734,6 +751,7 @@ fn guard_main() -> i32 {
     if !home.is_empty() {
         allow.push(crate::shared::dir_in(std::path::Path::new(&home)).to_string_lossy().into_owned());
     }
+    allow.extend(settings_text().map(|s| boundary_allow(&s)).unwrap_or_default());
     let mut sys: Vec<String> = if cfg!(windows) {
         ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "LOCALAPPDATA", "APPDATA"]
             .iter()
@@ -897,6 +915,8 @@ fn can_write(_: &str) -> bool {
 struct Scan {
     segs: Vec<Vec<String>>,
     redirects: Vec<String>,
+    /// 리다이렉트가 나온 단계 번호 — 명령 안의 `cd`를 따라 기준 폴더를 고른다 (redirects와 같은 순서)
+    redirect_at: Vec<usize>,
     word: String,
     seg: Vec<String>,
     redirect: bool,
@@ -908,7 +928,12 @@ impl Scan {
             return;
         }
         let w = std::mem::take(&mut self.word);
-        if std::mem::take(&mut self.redirect) { self.redirects.push(w) } else { self.seg.push(w) }
+        if std::mem::take(&mut self.redirect) {
+            self.redirects.push(w);
+            self.redirect_at.push(self.segs.len());
+        } else {
+            self.seg.push(w)
+        }
     }
     fn seg(&mut self) {
         self.word();
@@ -918,37 +943,38 @@ impl Scan {
     }
     /// 경로 후보 낱말 — (단계 번호, 낱말, '돌릴 프로그램' 자리(run_slots)인가). 낱말 자체와, 경로로 시작하지 않는
     /// 낱말의 조각(`--path=D:/x`, `bash -c "cat D:/x"`, `open('D:/x','w')`)이다 — 조각은 낱말의 자리를 따른다.
-    /// `"C:\Program Files\x"`는 쪼개지 않는다. 리다이렉트 대상은 단계 번호가 없고 쓰기 자리다
+    /// `"C:\Program Files\x"`는 쪼개지 않는다. 리다이렉트 대상은 단계 번호가 없고 쓰기 자리다.
+    /// 끝 칸은 기준 폴더를 고를 단계 번호다(리다이렉트는 나온 단계)
     fn tokens(&self) -> Vec<Token<'_>> {
         let mut out = Vec::new();
         for (si, seg) in self.segs.iter().enumerate() {
             let run = run_slots(seg);
             for (i, w) in seg.iter().enumerate() {
-                push_token(&mut out, Some(si), w, run.contains(&i));
+                push_token(&mut out, Some(si), w, run.contains(&i), si);
             }
         }
-        for r in &self.redirects {
-            push_token(&mut out, None, r, false);
+        for (r, &at) in self.redirects.iter().zip(&self.redirect_at) {
+            push_token(&mut out, None, r, false, at);
         }
         out
     }
 }
 
-/// 경로 후보 낱말 하나 — 나온 단계(리다이렉트면 None), 낱말, 돌릴 프로그램 자리인가
-type Token<'a> = (Option<usize>, &'a str, bool);
+/// 경로 후보 낱말 하나 — 나온 단계(리다이렉트면 None), 낱말, 돌릴 프로그램 자리인가, 기준 폴더를 고를 단계
+type Token<'a> = (Option<usize>, &'a str, bool, usize);
 
-fn push_token<'a>(out: &mut Vec<Token<'a>>, seg: Option<usize>, w: &'a str, run: bool) {
-    out.push((seg, w, run));
+fn push_token<'a>(out: &mut Vec<Token<'a>>, seg: Option<usize>, w: &'a str, run: bool, at: usize) {
+    out.push((seg, w, run, at));
     // 쓸 곳을 받는 짧은 옵션에 붙은 경로 (`cp -t/밖` · `sort -o/밖` · `gcc -o/밖`) — 낱말이 `-`로 시작해 경로로
     // 보이지 않았다. -o · -t만 본다 — `-I/usr/local/include` · `-L/opt/homebrew/lib`는 읽는 자리라 걸면 빌드가 막힌다
     if let Some(glued) = w.strip_prefix("-o").or_else(|| w.strip_prefix("-t")) {
         if path_start(glued) {
-            out.push((seg, glued, run));
+            out.push((seg, glued, run, at));
         }
     }
     if !path_start(w) {
         out.extend(
-            w.split(|c: char| c.is_whitespace() || "'\"(),;=[]".contains(c)).filter(|t| !t.is_empty()).map(|t| (seg, t, run)),
+            w.split(|c: char| c.is_whitespace() || "'\"(),;=[]".contains(c)).filter(|t| !t.is_empty()).map(|t| (seg, t, run, at)),
         );
     }
 }
@@ -1074,7 +1100,16 @@ fn scan_cmd(cmd: &str) -> Scan {
     let mut s = Scan::default();
     let mut q: Option<char> = None;
     let mut brace = false; // `${…}` 변수 — 중괄호가 단계를 끊지 않게 낱말에 남긴다
-    for c in cmd.chars() {
+    let chars: Vec<char> = cmd.chars().collect();
+    // 이 줄에서 연 heredoc — (끝 낱말, 앞 탭 떼기 `<<-`, 끝 낱말을 따옴표로 묶었나)
+    let mut here: Vec<(String, bool, bool)> = Vec::new();
+    // 본문을 데이터로 건너뛰어도 되는가 — cat · tee가 받고 파이프로 넘기지 않을 때만. 그 밖(bash · python …)은
+    // 본문이 실행되는 코드라 지금처럼 명령으로 훑는다
+    let mut here_data = true;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
         match q {
             Some(qc) if c == qc => q = None,
             Some(_) => s.word.push(c),
@@ -1097,6 +1132,41 @@ fn scan_cmd(cmd: &str) -> Scan {
                 s.seg();
                 s.seg.push("&".into());
             }
+            // heredoc (`<<EOF` · `<<'EOF'` · `<<-EOF`) — 끝 낱말을 읽어 둔다. `<<<`(here-string)은 아니다
+            None if c == '<' && chars.get(i) == Some(&'<') && chars.get(i + 1) != Some(&'<') => {
+                s.word();
+                i += 1;
+                let strip = chars.get(i) == Some(&'-');
+                i += usize::from(strip);
+                while chars.get(i).is_some_and(|c| *c == ' ' || *c == '\t') {
+                    i += 1;
+                }
+                let (mut delim, mut quoted) = (String::new(), false);
+                while let Some(&d) = chars.get(i).filter(|d| !d.is_whitespace() && !"|;&<>()".contains(**d)) {
+                    if matches!(d, '\'' | '"' | '\\') {
+                        quoted = true;
+                    } else {
+                        delim.push(d);
+                    }
+                    i += 1;
+                }
+                here_data &= s.seg.get(verb_at(&s.seg)).is_some_and(|v| matches!(cmd_name(v).as_str(), "cat" | "tee"));
+                if !delim.is_empty() {
+                    here.push((delim, strip, quoted));
+                }
+            }
+            None if c == '|' && !here.is_empty() => {
+                here_data = false; // `cat <<EOF | bash` — 본문이 실행된다
+                s.seg();
+            }
+            None if c == '\n' && !here.is_empty() => {
+                s.seg();
+                if here_data {
+                    i = skip_heredocs(&chars, i, &here);
+                }
+                here.clear();
+                here_data = true;
+            }
             None if "|;(){}`\n\r".contains(c) => s.seg(),
             None if c == '>' => {
                 s.word();
@@ -1108,6 +1178,32 @@ fn scan_cmd(cmd: &str) -> Scan {
     }
     s.seg();
     s
+}
+
+/// heredoc 본문을 건너뛴 자리 — 본문은 파일에 쓸 글이라 경로처럼 생긴 낱말(`"outDir": "../dist"`)이 밖으로
+/// 잡혔다. 끝 낱말만 있는 줄까지 넘긴다. 따옴표 없는 끝 낱말의 본문은 `$(…)` · 백틱이 실행되므로, 그런
+/// 본문이 나오면 거기서 멈춰 나머지를 명령처럼 훑게 한다
+fn skip_heredocs(chars: &[char], mut i: usize, here: &[(String, bool, bool)]) -> usize {
+    for (delim, strip, quoted) in here {
+        let start = i;
+        loop {
+            let line_start = i;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            let line: String = chars[line_start..i].iter().collect();
+            i = (i + 1).min(chars.len());
+            let line = line.trim_end_matches('\r');
+            if (if *strip { line.trim_start_matches('\t') } else { line }) == delim || i >= chars.len() {
+                break;
+            }
+        }
+        let body: String = chars[start..i].iter().collect();
+        if !quoted && (body.contains("$(") || body.contains('`')) {
+            return start;
+        }
+    }
+    i
 }
 
 /// 읽기만 하는 명령 (소문자, 확장자 뗀 이름). 쓰는 옵션이 있는 것(sort -o, sed -i, find -delete,
@@ -1144,6 +1240,12 @@ fn seg_read_only(seg: &[String], ps: bool) -> bool {
     let i = verb_at(seg);
     let Some(v) = seg.get(i) else { return true }; // `$x = (…)` — 괄호 안은 다음 단계가 본다
     let args = &seg[i + 1..];
+    // 버전만 묻는다 (`node --version` · `npm -v`) — 밖 읽기와 한 명령에 있어도 묻지 않게
+    if let [a] = args {
+        if matches!(a.as_str(), "--version" | "-v" | "-V" | "-version") {
+            return true;
+        }
+    }
     let name = cmd_name(v);
     // 두 글자 짧은 옵션은 값이 붙은 꼴(`-o/밖`)도 같은 옵션이다
     let has = |f: &[&str]| {
@@ -1182,6 +1284,17 @@ fn seg_changes_dir(seg: &[String]) -> bool {
     seg.get(verb_at(seg)).is_some_and(|v| {
         matches!(cmd_name(v).as_str(), "cd" | "pushd" | "popd" | "set-location" | "sl" | "push-location" | "pop-location" | "chdir")
     })
+}
+
+/// `cd` 단계가 옮겨 가는 곳 — 옵션(`-L` · cmd `/d` · `-Path`)을 건너뛴 첫 낱말. 모르면 None
+/// (인자 없음 · `-` · 변수 · popd)
+fn cd_target(seg: &[String]) -> Option<&str> {
+    let v = verb_at(seg);
+    if matches!(cmd_name(seg.get(v)?).as_str(), "popd" | "pop-location") {
+        return None;
+    }
+    let t = seg[v + 1..].iter().find(|a| !a.starts_with('-') && !a.eq_ignore_ascii_case("/d"))?;
+    (!t.starts_with(['$', '%'])).then_some(t.as_str())
 }
 
 /// 밖 → 안 복사 (사용자 결정 2026-12-10) — 이 단계가 순수한 복사 명령이면 받는 곳(대상) 낱말을 돌려준다.
@@ -1557,12 +1670,24 @@ fn repo_guard(
             };
             // 경로 낱말 → 실제 경로. 상대 경로도 푼다 — 저장소 안의 링크가 밖을 가리킬 수 있다 (B336).
             // 맨 윗 폴더가 없는 절대 경로는 경로가 아닌 낱말이다(`'/api/'` 같은 정규식 · URL 조각)
-            let resolve = |t: &str| {
-                let top = top_dir(&norm_path(base, t, home))?;
+            // 명령 안의 cd를 따라간다 — 뒤 단계의 상대 경로는 옮긴 폴더 기준이다(`cd sub && node ../x`).
+            // 옮길 곳을 모르면(변수 · `-` · popd) 처음 자리로 본다. 단계 i의 기준은 bases[i], 끝 칸은 마지막 단계 뒤
+            let mut bases = Vec::with_capacity(scan.segs.len() + 1);
+            let mut cur = base.to_string();
+            for s in &scan.segs {
+                bases.push(cur.clone());
+                if seg_changes_dir(s) {
+                    cur = cd_target(s).map_or_else(|| base.to_string(), |t| norm_path(&cur, t, home));
+                }
+            }
+            bases.push(cur);
+            let base_at = |at: usize| bases.get(at).map_or(base, String::as_str);
+            let resolve = |b: &str, t: &str| {
+                let top = top_dir(&norm_path(b, t, home))?;
                 if path_start(t) && !t.starts_with('~') && !(fs.exists)(&top) {
                     return None;
                 }
-                Some(real(t))
+                Some((fs.real)(&norm_path(b, t, home)))
             };
             let tokens = scan.tokens();
             // 보호 목록을 쓰는 자리인가 — 리다이렉트 대상, 또는 읽기가 아닌 단계의 인자. 돌릴 프로그램 자리
@@ -1572,30 +1697,36 @@ fn repo_guard(
                 let s = &scan.segs[i];
                 !run && !seg_read_only(s, ps) && !git_stages(s) && copy_dest(s, ps).is_none_or(|d| d == t)
             };
-            if let Some(&(_, t, _)) =
-                tokens.iter().find(|&&(si, t, run)| writes_to(si, t, run) && resolve(t).is_some_and(|p| protected(&p)))
+            if let Some(&(_, t, _, _)) = tokens
+                .iter()
+                .find(|&&(si, t, run, at)| writes_to(si, t, run) && resolve(base_at(at), t).is_some_and(|p| protected(&p)))
             {
                 return Some(decision(Verdict::Guarded(t.to_string()), root, en));
             }
             // 밖을 가리키는 경로 낱말인가. `run` = 돌릴 프로그램 자리 (Scan::tokens).
             // 도구가 사는 곳은 돌릴 때와, 사용자가 고칠 수 없는 곳일 때만 봐준다 (B341)
-            let outside = |t: &str, run: bool| {
-                resolve(t).is_some_and(|p| !allowed(&p) && !(tool_home(&p) && (run || !(fs.writable)(&p))))
+            let outside = |b: &str, t: &str, run: bool| {
+                resolve(b, t).is_some_and(|p| !allowed(&p) && !(tool_home(&p) && (run || !(fs.writable)(&p))))
             };
             // 작업 폴더가 이미 밖이면 상대 경로가 모두 밖이다
             let cwd_out = !allowed(&real(base));
-            let hit = tokens.iter().find(|&&(_, t, run)| outside(t, run)).map(|&(_, t, _)| t.to_string());
+            let hit = tokens.iter().find(|&&(_, t, run, at)| outside(base_at(at), t, run)).map(|&(_, t, _, _)| t.to_string());
             let hit = hit.or_else(|| cwd_out.then(|| base.to_string()))?;
             // 밖이 걸렸다 — 모든 단계가 읽기(또는 밖 → 안 복사)이고 밖으로 가는 리다이렉트가 없으면 통과.
             // 복사는 대상이 안일 때만이다. 디렉터리를 옮기는 단계가 있으면 상대 대상이 어디인지 몰라 복사를 받지 않는다.
             // 명령 치환(백틱 · `$(`)이 있으면 단계가 쪼개져 대상의 뒷부분이 안 보인다 — 복사를 받지 않는다
             let moves = scan.segs.iter().any(|s| seg_changes_dir(s)) || cmd.contains('`') || cmd.contains("$(");
-            let copy_in = |s: &[String]| !moves && copy_dest(s, ps).is_some_and(|d| !outside(d, false));
-            let to_out = scan.redirects.iter().find(|r| outside(r, false) || (cwd_out && !path_start(r) && *r != "$null"));
+            let copy_in = |s: &[String]| !moves && copy_dest(s, ps).is_some_and(|d| !outside(base, d, false));
+            let to_out = scan
+                .redirects
+                .iter()
+                .zip(&scan.redirect_at)
+                .find(|&(r, &at)| outside(base_at(at), r, false) || (cwd_out && !path_start(r) && r != "$null"))
+                .map(|(r, _)| r);
             // 이 저장소의 워크트리 정리(worktree_cleanup)도 통과다 — 작업 폴더가 안이고 명령이 폴더를 옮기지 않을 때만.
             // 아니면 다른 저장소의 브랜치 · 워크트리를 치운다
             let cleanup = |s: &[String]| {
-                !moves && !cwd_out && worktree_cleanup(s).is_some_and(|sel| sel.iter().all(|d| !outside(d, false)))
+                !moves && !cwd_out && worktree_cleanup(s).is_some_and(|sel| sel.iter().all(|d| !outside(base, d, false)))
             };
             if to_out.is_none() && scan.segs.iter().all(|s| seg_read_only(s, ps) || copy_in(s) || cleanup(s)) {
                 return None;
@@ -1638,14 +1769,15 @@ fn decision(v: Verdict, root: &str, en: bool) -> String {
             "ask",
             format!(
                 "EQMUX 저장소 경계: {raw} 는 배정된 저장소({root}) 밖이다. 밖을 고치거나, 밖 경로를 받는데 읽기만 하는지 \
-                 알 수 없는 명령이다 — 허용하면 이번 한 번 실행된다."
+                 알 수 없는 명령이다 — 허용하면 이번 한 번 실행된다. 자주 쓰는 폴더면 설정 › 보안 › 같이 써도 되는 폴더에 넣는다."
             ),
         ),
         (Verdict::Ask(raw), true) => (
             "ask",
             format!(
                 "EQMUX repository boundary: {raw} is outside the assigned repository ({root}). This changes something \
-                 outside it, or takes an outside path without being a known read-only command — allowing runs it this once."
+                 outside it, or takes an outside path without being a known read-only command — allowing runs it this once. \
+                 For a folder you use often, add it under Settings › Security › Allowed folders outside the repository."
             ),
         ),
         (Verdict::Delete(raw), false) => (
@@ -2059,6 +2191,54 @@ mod tests {
         assert_eq!(console_cp(0, Some("x")), None);
         assert_eq!(console_cp(65001, None), None); // UTF-8 콘솔은 그대로 둔다
         assert_eq!(console_cp(0, Some("65001")), None);
+    }
+
+    /// 오판 고침 (2026-12-21 — 실제 승인 창 7건 중 5건) — heredoc 본문은 데이터, 명령 안 cd를 따라간다, 버전 확인은 읽기.
+    /// 같이 써도 되는 폴더(설정 boundaryAllow)는 저장소 안처럼 본다
+    #[test]
+    fn repo_guard_heredoc_cd_version_and_allowed_dirs() {
+        let (base, sys) = guard_dirs();
+        let yes = |_: &str| true;
+        let same = |p: &str| p.to_string();
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same, var: &no_var };
+        let run = |allow: &[String], cwd: &str, cmd: &str| {
+            let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": cwd });
+            guard_kind(&repo_guard("/w/app", "/home/u", allow, &sys, &guard_locked(), &fs, &p, false))
+        };
+        let bash = |cmd: &str| run(&base, "/w/app", cmd);
+        // heredoc 본문 — cat · tee가 받아 파일에 쓰는 글이다
+        assert_eq!(bash("mkdir -p web && cat > package.json <<'EOF'\n{ \"outDir\": \"../dist\", \"x\": \"/w/other/y\" }\nEOF\nnpm i"), "allow");
+        assert_eq!(bash("cd server && cat > m/routes.ts <<EOF\nimport type { DB } from \"../../db.ts\";\nEOF"), "allow");
+        assert_eq!(bash("git commit -F - <<'EOF'\nmsg\nEOF\n"), "allow");
+        assert_eq!(bash("cat <<-EOF > a.txt\n\t../../x\n\tEOF\necho done"), "allow", "<<- 는 끝 줄의 앞 탭을 뗀다");
+        // 본문 뒤의 명령은 그대로 본다 · 쓰는 곳(리다이렉트)도 그대로 본다
+        assert_eq!(bash("cat > a.txt <<'EOF'\nhi\nEOF\necho x > /w/other/b"), "ask");
+        assert_eq!(bash("cat > /w/other/a.txt <<'EOF'\nhi\nEOF"), "ask");
+        // 본문이 실행되는 꼴은 지금처럼 훑는다 — 해석기 · 파이프 · 따옴표 없는 끝 낱말의 $(…)
+        assert_eq!(bash("bash <<'EOF'\necho x > /w/other/a\nEOF"), "ask");
+        assert_eq!(bash("cat <<'EOF' | sh\nrm -rf /w/other\nEOF"), "deny");
+        assert_eq!(bash("cat > a.txt <<EOF\n$(rm -rf /w/other)\nEOF"), "deny");
+        assert_eq!(bash("cat > a.txt <<'EOF'\n$(rm -rf /w/other)\nEOF"), "allow", "따옴표 끝 낱말은 펼치지 않는다");
+        // 명령 안의 cd를 따라간다 — 안으로 옮긴 뒤의 상대 경로는 안이다
+        assert_eq!(bash("cd _local/check; node ../../node_modules/typescript/bin/tsc --noEmit"), "allow");
+        assert_eq!(bash("cd /w/app/_local/check/src-tauri && CARGO_TARGET_DIR=../../../target cargo test"), "allow");
+        // 밖으로 옮긴 뒤의 상대 쓰기는 밖이다 (예전에는 처음 자리 기준이라 통과했다)
+        assert_eq!(bash("cd /w/other && echo x > a.txt"), "ask");
+        assert_eq!(bash("cd sub && cd ../.. && echo x > a.txt"), "ask");
+        assert_eq!(bash("cd /w/other; git commit -am x"), "ask");
+        assert_eq!(bash("cd $X && echo x > ../a.txt"), "ask", "옮길 곳을 모르면 처음 자리 기준");
+        // 버전만 묻는 명령은 읽기다
+        assert_eq!(bash("ls /w/other; node --version; npm -v"), "allow");
+        assert_eq!(bash("ls /w/other; node x.js"), "ask");
+        // 같이 써도 되는 폴더
+        let mut open = base.to_vec();
+        open.push("/w/flutter".into());
+        assert_eq!(run(&open, "/w/app", "/w/flutter/bin/flutter.bat analyze"), "allow");
+        assert_eq!(run(&open, "/w/app", "echo x > /w/flutter/a"), "allow");
+        assert_eq!(run(&base, "/w/app", "/w/flutter/bin/flutter.bat analyze"), "ask");
+        assert_eq!(run(&open, "/w/app", "echo x >> /home/u/.zshrc"), "deny", "보호 목록이 먼저다");
+        assert_eq!(boundary_allow(r#"{"boundaryAllow":["D:/flutter"," ",3,"  D:/x  "],"language":"ko"}"#), ["D:/flutter", "D:/x"]);
+        assert!(boundary_allow("{}").is_empty() && boundary_allow("not json").is_empty());
     }
 
     /// 저장소 경계 — 밖은 읽기만. 쓰기 도구·쓰는 명령이 밖(`..` 탈출·`~` 포함)을 잡으면 거부

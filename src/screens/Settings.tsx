@@ -18,6 +18,7 @@ import {
 import type { AppSettings } from "../backend/settings";
 import { agentClis, agentClisReady, refreshAgentClis } from "../backend/agentprobe";
 import { isTauri } from "../backend/pty";
+import { pickFolder } from "../backend/workspaces";
 import { openLink } from "../backend/browser";
 import { defaultShell, setDefaultShell, setSettingsCat, settingsCat, SHELLS } from "../state";
 import { t, tf } from "../i18n";
@@ -423,9 +424,14 @@ export function Settings() {
   // 음소거(FR-G-35)는 이 화면에 행이 없다 — 세션 상세에서만 켜고 끈다. 비교와 복원 양쪽에서
   // 빼야 '보이는 값이 전부 기본값이면 버튼이 꺼진다'가 성립하고, 복원이 보이지 않는 목록을
   // 조용히 지우지 않는다 (B53). 첫 실행 고지를 봤다는 표시도 같다 — 복원이 고지를 다시 띄우지 않게
-  const visible = (x: AppSettings) => JSON.stringify({ ...x, muted: [], firstRunSeen: false });
+  const visible = (x: AppSettings) => JSON.stringify({ ...x, muted: [], firstRunSeen: false, boundaryAllow: [] });
   const isDefault = () => visible(settings()) === visible(DEFAULT_SETTINGS);
-  const resetTo = (): AppSettings => ({ ...DEFAULT_SETTINGS, muted: settings().muted, firstRunSeen: settings().firstRunSeen });
+  const resetTo = (): AppSettings => ({
+    ...DEFAULT_SETTINGS,
+    muted: settings().muted,
+    firstRunSeen: settings().firstRunSeen,
+    boundaryAllow: settings().boundaryAllow, // 사람이 하나씩 넣은 목록 — 복원 확인창에 안 보이는 것을 조용히 지우지 않는다 (B53)
+  });
   // 복원은 확인을 거친다 (B203) — 언어·슬롯 수·예산·창 닫기까지 한 번에 바뀌었다. 바뀌는 행만 '지금 → 기본값'으로 보인다
   const [askReset, setAskReset] = createSignal(false);
   const resetLines = () => {
@@ -575,6 +581,9 @@ export function Settings() {
           <Show when={cat() === "runtime"}>
             <CliAgentsCard />
           </Show>
+          <Show when={cat() === "security"}>
+            <BoundaryAllowCard />
+          </Show>
           {/* 첫 실행 고지 다시 보기 · 다른 도구 전역 지시 점검 · 진단 정보 복사 (0.6 §10 · §14 · §9-3) */}
           <Show when={cat() === "about"}>
             <div class="card set-card">
@@ -583,6 +592,43 @@ export function Settings() {
             </div>
           </Show>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/** 같이 써도 되는 폴더 (저장소 경계 · 사용자 결정 2026-12-21) — 저장소 밖이지만 에이전트가 묻지 않고 쓰고 돌리는 폴더.
+ *  설치한 도구(D:/flutter)나 함께 보는 옆 폴더를 넣는다. 보호 목록은 여기 넣어도 막는다 (Rust repo_guard가 먼저 본다).
+ *  고르기는 폴더 선택 창으로만 받는다 — 글자로 받으면 오타 하나가 엉뚱한 곳을 연다 */
+function BoundaryAllowCard() {
+  const list = () => settings().boundaryAllow;
+  const [picking, setPicking] = createSignal(false);
+  const add = async () => {
+    setPicking(true);
+    const path = await pickFolder().finally(() => setPicking(false));
+    if (path) updateSettings({ boundaryAllow: [...list(), path] });
+  };
+  return (
+    <div class="card set-card">
+      <div class="set-card-title">{t("같이 써도 되는 폴더")}</div>
+      <div class="set-card-sub mono">
+        {t("저장소 밖이지만 에이전트가 묻지 않고 쓰고 실행하는 폴더입니다. 설치한 도구나 함께 보는 옆 폴더를 넣으세요. Claude 설정 · 셸 시작 파일 같은 보호 목록은 여기 넣어도 막습니다.")}
+      </div>
+      <For each={list()} fallback={<div class="set-row muted">{t("아직 없습니다 — 저장소 밖은 쓰기 전에 묻습니다")}</div>}>
+        {(dir) => (
+          <div class="set-row">
+            <span class="mono set-label">{dir}</span>
+            <button class="btn ghost" onClick={() => updateSettings({ boundaryAllow: list().filter((d) => d !== dir) })}>
+              {t("빼기")}
+            </button>
+          </div>
+        )}
+      </For>
+      <div class="set-row">
+        <span class="set-desc">{t("다음 명령부터 바로 적용됩니다 — 세션을 다시 띄우지 않아도 됩니다")}</span>
+        <button class="btn" disabled={picking() || !isTauri()} onClick={() => void add()}>
+          {t("폴더 추가…")}
+        </button>
       </div>
     </div>
   );
