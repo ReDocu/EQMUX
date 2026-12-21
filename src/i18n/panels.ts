@@ -5,6 +5,12 @@ export const dict: Record<string, string> = {
   // ── 대화 탭 0.5 (W5) ──
   "모든 워크스페이스": "All workspaces",
   "사람이 쓰는 메시지는 800자 상한에서 뺍니다": "Messages you write are exempt from the 800-character limit",
+  // 일괄 명령 — 받을 세션을 골라 같은 명령을 보낸다
+  "명령 받을 세션": "Send to",
+  "{n}개 고름": "{n} selected",
+  "안 고르면 @all": "None selected = @all",
+  "해제": "Clear",
+  "고른 {n}개 세션에 보낼 명령…": "Command for the {n} selected session(s)…",
   "끄면 다른 워크스페이스와 오간 메시지를 숨깁니다": "Turn off to hide messages exchanged with other workspaces",
   "이전 200건": "Previous 200",
   "완료 보고 — 에이전트가 맡은 일을 끝냈다고 밝혔습니다": "Done report — the agent says its assigned work is finished",

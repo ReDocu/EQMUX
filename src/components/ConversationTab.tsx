@@ -7,6 +7,7 @@ import {
   deliveryOf,
   ensureConversation,
   exportConversation,
+  groupBatches,
   hasOlder,
   loadOlder,
   loadingOlder,
@@ -27,8 +28,9 @@ import { t, tf } from "../i18n";
 import { draftRequest, focusSession, jumpToSession, pushLayer, scopeWorkspace, setDraftRequest, setView, tick, view } from "../state";
 import { ContextMenu, Eyebrow, notify } from "./ui";
 import { SessionPortrait } from "./PersonaAvatar";
-import { effectiveTitle, sessionName as sessionNameOf } from "../types";
+import { effectiveTitle, sessionName as sessionNameOf, statusText } from "../types";
 import type { ConversationMessage, Session } from "../types";
+import type { Delivery } from "../backend/conversation";
 import { jobName, revealLabel } from "../labels";
 import { isImeEnter } from "../platform";
 
@@ -41,6 +43,8 @@ import { isImeEnter } from "../platform";
 const [clearedIds, setClearedIds] = createSignal<Record<string, Set<string>>>({});
 /** `모든 프로젝트` 필터 칩 — 끄면 다른 프로젝트와 오간 메시지를 숨긴다 (탭을 오가도 남게 모듈 스코프) */
 const [allProjects, setAllProjects] = createSignal(true);
+/** 일괄 명령 받을 세션 — 워크스페이스별로 고른 세션 id (탭을 오가도 남게 모듈 스코프) */
+const [picked, setPicked] = createSignal<Record<string, string[]>>({});
 /** 펼친 긴 본문 — 4줄을 넘는 본문은 접어 둔다 */
 const [expanded, setExpanded] = createSignal<Set<string>>(new Set());
 const FOLD_LINES = 4;
@@ -152,6 +156,36 @@ export function ConversationTab() {
     if (mi) v = v.filter((m) => touchesMission(m, mi.assigned));
     return filter() === "미확인" ? v.filter((m) => m.unread) : v;
   });
+  // 일괄 명령 묶음 — 묶음의 첫 줄만 카드로 그리고 나머지 받는 사람은 그 카드에 싣는다.
+  // 카드 목록은 메시지 객체 그대로 걸러 둬서 tick마다 DOM을 새로 만들지 않는다
+  const batchOf = createMemo(() => new Map(groupBatches(shown()).map((g) => [g[0].id, g])));
+  const heads = createMemo(() => shown().filter((m) => batchOf().has(m.id)));
+  const deliveryWord = (d: Delivery) =>
+    t(d === "queued" ? "대기 중" : d === "dropped" ? "버려짐" : d === "sending" ? "보내는 중" : "전달됨");
+
+  // 받을 세션 고르기 (일괄 명령) — 이 팀 세션, '다른 워크스페이스 포함'이면 다른 프로젝트 세션도 프로젝트별로
+  const pickGroups = createMemo(() => {
+    tick();
+    const here = ws();
+    if (!here) return [];
+    const labels = projectLabels();
+    const groups = [{ id: here.id, name: labels.get(here.id) ?? here.name, sessions: wsSessions() }];
+    if (allProjects())
+      for (const [id, name] of labels)
+        if (id !== here.id) groups.push({ id, name, sessions: backend.listSessions().filter((s) => s.workspaceId === id) });
+    return groups.filter((g) => g.sessions.length > 0);
+  });
+  // 지금 보이는 세션만 남긴다 — 닫힌 세션·숨긴 프로젝트 세션에 명령이 가지 않게
+  const pickedIds = () => {
+    const ok = new Set(pickGroups().flatMap((g) => g.sessions.map((s) => s.id)));
+    return (picked()[ws()?.id ?? ""] ?? []).filter((id) => ok.has(id));
+  };
+  const setPickedIds = (ids: string[]) => {
+    const w = ws();
+    if (w) setPicked({ ...picked(), [w.id]: ids });
+  };
+  const togglePick = (id: string) =>
+    setPickedIds(pickedIds().includes(id) ? pickedIds().filter((x) => x !== id) : [...pickedIds(), id]);
 
   // 메시지 메뉴 — 답장 · 다른 프로젝트로 전달 · 페인으로 점프 · 본문 복사 · 첨부 파일 열기
   const [msgMenu, setMsgMenu] = createSignal<{ x: number; y: number; m: ConversationMessage } | null>(null);
@@ -303,6 +337,16 @@ export function ConversationTab() {
         to = hit.id;
         text = rest.slice(hit.len).trim();
       }
+    } else if (pickedIds().length > 0) {
+      // 일괄 명령 — 고른 세션마다 같은 본문을 한 줄씩. 하나가 실패해도 나머지는 보낸다
+      const fails: string[] = [];
+      for (const id of pickedIds()) {
+        const e = await sendConversation(sessionOf(id)?.workspaceId ?? w.id, id, selType(), body, w.id);
+        if (e) fails.push(`${label(id)}: ${e}`);
+      }
+      setError(fails.length ? fails.join(" · ") : null);
+      if (!fails.length) setDraft("");
+      return;
     }
     if (!text) {
       // 멘션만 치고 끝낸 경우 — 조용히 삼키면 "보내기가 안 먹는다"로 읽힌다
@@ -467,8 +511,10 @@ export function ConversationTab() {
             </div>
           }
         >
-          <For each={shown()}>
-            {(m) => (
+          <For each={heads()}>
+            {(m) => {
+              const batch = () => batchOf().get(m.id) ?? [m];
+              return (
               <div
                 class="card conv-msg"
                 classList={{ unread: m.unread, mine: m.from === "나" }}
@@ -480,7 +526,7 @@ export function ConversationTab() {
                 <div class="conv-msg-top">
                   <span class="conv-author">
                     <SessionPortrait sessionId={m.from} />
-                    <span title={titleTip(m.from)}>{label(m.from)}</span> → {label(m.to)}
+                    <span title={titleTip(m.from)}>{label(m.from)}</span> → {batch().map((x) => label(x.to)).join(", ")}
                   </span>
                   <span class={`conv-type mono t-${TYPE_COLOR[m.type]}`}>{m.type.toUpperCase()}</span>
                   <Show when={m.type === "escalate" && m.severity === "high"}>
@@ -503,7 +549,7 @@ export function ConversationTab() {
                       )}
                     </Show>
                   </Show>
-                  <Show when={m.from === "나" && deliveryOf(m.id)}>
+                  <Show when={batch().length === 1 && m.from === "나" && deliveryOf(m.id)}>
                     {(d) => (
                       <span
                         class="mono conv-delivery"
@@ -518,7 +564,7 @@ export function ConversationTab() {
                                 : undefined
                         }
                       >
-                        {d() === "queued" ? t("대기 중") : d() === "dropped" ? t("버려짐") : d() === "sending" ? t("보내는 중") : t("전달됨")}
+                        {deliveryWord(d())}
                       </span>
                     )}
                   </Show>
@@ -530,6 +576,19 @@ export function ConversationTab() {
                 >
                   {m.body}
                 </div>
+                {/* 일괄 명령 — 받는 세션마다 전달 상태 (원장은 세션마다 한 줄) */}
+                <Show when={batch().length > 1}>
+                  <div class="mono conv-batch">
+                    <For each={batch()}>
+                      {(x) => (
+                        <span classList={{ ok: deliveryOf(x.id) === "delivered", dropped: deliveryOf(x.id) === "dropped" }}>
+                          {label(x.to)}
+                          <Show when={deliveryOf(x.id)}>{(d) => <> {deliveryWord(d())}</>}</Show>
+                        </span>
+                      )}
+                    </For>
+                  </div>
+                </Show>
                 <Show when={foldable(m.body)}>
                   <button
                     class="btn ghost conv-fold"
@@ -551,11 +610,53 @@ export function ConversationTab() {
                   )}
                 </Show>
               </div>
-            )}
+              );
+            }}
           </For>
         </Show>
       </div>
       <div class="conv-composer card">
+        {/* 받을 세션 (일괄 명령) — 고르면 그 세션들에만, 안 고르면 예전처럼 @all. `@이름`으로 시작하면 그쪽이 앞선다 */}
+        <Show when={pickGroups().length > 0}>
+          <div class="conv-pick">
+            <div class="conv-pick-head">
+              <span class="muted">{t("명령 받을 세션")}</span>
+              <span class="mono muted">
+                {pickedIds().length > 0 ? tf("{n}개 고름", { n: pickedIds().length }) : t("안 고르면 @all")}
+              </span>
+              <span class="conv-head-gap" />
+              <button class="btn ghost conv-act" onClick={() => setPickedIds(pickGroups().flatMap((g) => g.sessions.map((s) => s.id)))}>
+                {t("전체")}
+              </button>
+              <button class="btn ghost conv-act" disabled={pickedIds().length === 0} onClick={() => setPickedIds([])}>
+                {t("해제")}
+              </button>
+            </div>
+            <For each={pickGroups()}>
+              {(g) => (
+                <div class="conv-pick-row">
+                  <Show when={pickGroups().length > 1}>
+                    <span class="conv-proj mono">{g.name}</span>
+                  </Show>
+                  <For each={g.sessions}>
+                    {(s) => (
+                      <button
+                        class="conv-pick-it"
+                        classList={{ on: pickedIds().includes(s.id) }}
+                        aria-pressed={pickedIds().includes(s.id)}
+                        onClick={() => togglePick(s.id)}
+                      >
+                        <span class={`sdot ${s.status}`} />
+                        {nameOf(s)}
+                        <span class="muted">{statusText(s.status)}</span>
+                      </button>
+                    )}
+                  </For>
+                </div>
+              )}
+            </For>
+          </div>
+        </Show>
         <div class="conv-types">
           <For each={TYPES}>
             {(t) => (
@@ -594,7 +695,13 @@ export function ConversationTab() {
           </Show>
           <input
             ref={draftEl}
-            placeholder={t(ws() ? "@이름 질문… (@ 없으면 @all)" : "워크스페이스 탭을 먼저 여세요")}
+            placeholder={
+              !ws()
+                ? t("워크스페이스 탭을 먼저 여세요")
+                : pickedIds().length > 0
+                  ? tf("고른 {n}개 세션에 보낼 명령…", { n: pickedIds().length })
+                  : t("@이름 질문… (@ 없으면 @all)")
+            }
             disabled={!ws()}
             value={draft()}
             aria-autocomplete="list"

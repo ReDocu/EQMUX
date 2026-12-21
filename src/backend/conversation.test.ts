@@ -1,7 +1,7 @@
 // 주입 본문 단위 테스트 — 전달 경로(PTY·인박스)는 통합의 몫이고, 여기서는 "여러 건을 어떻게
 // 한 줄로 접는가"만 본다: 단건/묶음 접두 · 개행 평탄화 · 상한에서 덩어리 갈리기.
 import { describe, expect, test } from "vitest";
-import { batches, cancelBrief, crossCopy, titlePrefix, consumeTaken, droppedIds, noteTaken, capQueue, deliveredIds, flushInboxOnState, fmt, fmtNotice, goneName, injectedMsgIds, sentState, touchesMission, orphanedInbox, pendingBrief, queueBrief, pendingReason, prependOlder, splitPending, unmanagedAgent } from "./conversation";
+import { batches, cancelBrief, crossCopy, groupBatches, titlePrefix, consumeTaken, droppedIds, noteTaken, capQueue, deliveredIds, flushInboxOnState, fmt, fmtNotice, goneName, injectedMsgIds, sentState, touchesMission, orphanedInbox, pendingBrief, queueBrief, pendingReason, prependOlder, splitPending, unmanagedAgent } from "./conversation";
 import { noteUserInput, typedText } from "./pty";
 import type { ConversationMessage } from "../types";
 
@@ -270,5 +270,18 @@ describe("받는 사람 · 사본 (U121 · B210)", () => {
     // @all 전달도 사본을 남긴다 (B266) — 그대로 @all이면 보낸 쪽 팀 전체에게 가므로 받는 프로젝트를 붙인다
     expect(crossCopy("B", "@all", "A", "app-b")).toBe("@all@app-b");
     expect(crossCopy("B", "@all", "A")).toBe("@all@B");
+  });
+});
+
+describe("groupBatches", () => {
+  const to = (who: string, body = "테스트 돌려", ts = 1_000, from = "나") => ({ ...msg(from, body), id: `${who}:${ts}`, to: who, ts });
+  test("같은 명령을 여러 세션에 보낸 줄은 한 묶음, 나머지는 한 줄씩", () => {
+    const g = groupBatches([to("a"), to("b", undefined, 2_000), to("c", "다른 말"), to("d", undefined, 20_000), to("나", "답", 20_100, "a")]);
+    expect(g.map((x) => x.map((m) => m.to))).toEqual([["a", "b"], ["c"], ["d"], ["나"]]);
+  });
+  test("@all · 같은 세션에 두 번 · 10초 넘게 벌어진 줄은 묶지 않는다", () => {
+    expect(groupBatches([{ ...to("a"), to: "@all" }, { ...to("b"), to: "@all" }]).length).toBe(2);
+    expect(groupBatches([to("a"), to("a", undefined, 1_500)]).length).toBe(2);
+    expect(groupBatches([to("a"), to("b", undefined, 12_000)]).length).toBe(2);
   });
 });

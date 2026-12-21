@@ -6291,6 +6291,55 @@ button.eq-chip-tx,
 .conv-note {
   font-size: 10px;
 }
+/* 받을 세션 (일괄 명령) — 세션이 많아도 입력칸을 밀어내지 않게 높이를 묶는다 */
+.conv-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 132px;
+  overflow-y: auto;
+  font-size: 10px;
+}
+.conv-pick-head,
+.conv-pick-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.conv-pick-it {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--eq-line);
+  border-radius: var(--eq-r-sm);
+  background: var(--eq-surface-2);
+  color: var(--eq-text);
+  font: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.conv-pick-it.on {
+  border-color: var(--eq-blue);
+  background: var(--eq-blue-soft);
+}
+.conv-batch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--eq-muted);
+}
+.conv-batch .ok {
+  color: var(--eq-green);
+}
+.conv-batch .dropped {
+  color: var(--eq-red);
+}
 /* 0.5 W1: 종료 확인 — 기본 포커스(취소)가 눈에 보이게 (mMpfq의 파란 테두리) */
 .exit-actions .btn:focus {
   outline: 1px solid var(--eq-blue);

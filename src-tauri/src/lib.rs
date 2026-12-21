@@ -1310,7 +1310,9 @@ fn msg_send(
     body: String,
 ) -> Result<messages::MsgRow, String> {
     messages::validate(&msg_type, &body)?; // 무효 발신은 상한을 소모하지 않는다
-    {
+    // 사람("나")은 상한에서 뺀다 — 상한은 에이전트끼리 핑퐁을 막는 것이고, 대화 탭의 일괄 명령은
+    // 고른 세션마다 한 줄씩 쓴다(세션 다섯에 두 번이면 10건). 에이전트 발신은 CLI(ipc.rs)라 "나"가 될 수 없다
+    if from != "나" {
         let mut map = rate.0.lock().map_err(|e| e.to_string())?;
         let times = map.entry(format!("{workspace}/{from}")).or_default();
         if !messages::allow_rate(times, workspace::now_ms()) {

@@ -129,6 +129,23 @@ export function ensureConversation(wsId: string): void {
 export const crossCopy = (wsId: string, to: string, fromWs?: string, toLabel: string = wsId): string | undefined =>
   !fromWs || fromWs === wsId ? undefined : to === "@all" ? `@all@${toLabel}` : to;
 
+/** 일괄 명령 묶음 (대화 탭) — 사람이 같은 타입·본문을 여러 세션에 잇달아 보낸 줄들을 한 카드로 본다.
+ *  표시만 묶는다: 원장에는 받는 세션마다 한 줄이고 전달 상태도 줄마다 따로다. 순수 함수 */
+export function groupBatches(msgs: readonly ConversationMessage[]): ConversationMessage[][] {
+  const out: ConversationMessage[][] = [];
+  for (const m of msgs) {
+    const g = out[out.length - 1];
+    const h = g?.[0];
+    const same =
+      h && m.from === "나" && h.from === "나" && m.to !== "@all" && h.to !== "@all" &&
+      m.type === h.type && m.body === h.body && !g.some((x) => x.to === m.to) &&
+      Math.abs((m.ts ?? 0) - (h.ts ?? 0)) < 10_000;
+    if (same) g.push(m);
+    else out.push([m]);
+  }
+  return out;
+}
+
 /** 직함 접두 길이 (U121) — `@클라이언트 개발자 확인 부탁`에서 직함이 차지한 글자 수. 띄어쓰기는 빼고 비교한다
  *  (Rust title_matches와 같은 규칙 — `@클라이언트개발자`도 닿는다). 직함 뒤는 공백이나 끝이어야 한다. 안 맞으면 0. 순수 함수 */
 export function titlePrefix(rest: string, title: string | undefined): number {
