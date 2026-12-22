@@ -983,6 +983,15 @@ fn path_start(t: &str) -> bool {
     t.starts_with(['/', '\\', '~']) || t.get(1..2) == Some(":")
 }
 
+/// 버리는 곳 · 표준 출구 — 파일이 아니라 경로로 풀지 않는다. PowerShell `$null`은 대소문자를 가리지 않는다.
+/// Windows에는 /dev가 없어 허용 목록으로 못 연다(`C:\dev`가 있으면 그 아래 파일로 풀린다). `NUL`은 Windows에서만 장치다
+fn null_sink(t: &str) -> bool {
+    t.eq_ignore_ascii_case("$null")
+        || (cfg!(windows) && t.eq_ignore_ascii_case("nul"))
+        || ["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"].contains(&t)
+        || t.starts_with("/dev/fd/")
+}
+
 /// 홈을 가리키는 변수로 시작하는 경로면 그 뒤 (`$HOME/.zshrc` → `/.zshrc`) — norm_path가 `~`로 바꿔 푼다.
 /// 모르는 변수는 풀지 않는다(안의 상대 경로로 보인다 — 휴리스틱의 한계)
 fn home_var_rest(raw: &str) -> Option<&str> {
@@ -1704,6 +1713,9 @@ fn repo_guard(
             bases.push(cur);
             let base_at = |at: usize| bases.get(at).map_or(base, String::as_str);
             let resolve = |b: &str, t: &str| {
+                if null_sink(t) {
+                    return None;
+                }
                 let top = top_dir(&norm_path(b, t, home))?;
                 if path_start(t) && !t.starts_with('~') && !(fs.exists)(&top) {
                     return None;
@@ -1742,7 +1754,7 @@ fn repo_guard(
                 .redirects
                 .iter()
                 .zip(&scan.redirect_at)
-                .find(|&(r, &at)| outside(base_at(at), r, false) || (cwd_out && !path_start(r) && r != "$null"))
+                .find(|&(r, &at)| outside(base_at(at), r, false) || (cwd_out && !path_start(r) && !null_sink(r)))
                 .map(|(r, _)| r);
             // 이 저장소의 워크트리 정리(worktree_cleanup)도 통과다 — 작업 폴더가 안이고 명령이 폴더를 옮기지 않을 때만.
             // 아니면 다른 저장소의 브랜치 · 워크트리를 치운다
@@ -2412,6 +2424,19 @@ mod tests {
         assert_eq!(at("/w/other", "ls && cat a.txt"), None);
         assert_eq!(guard_kind(&at("/w/other", "rm a.txt")), "deny");
         assert_eq!(guard_kind(&at("/w/other", "echo x > a.txt")), "ask");
+        // 버리는 곳은 경로가 아니다 — 허용 목록에 /dev/null이 없어도(Windows), 작업 폴더가 밖이어도 통과
+        let sink = |tool: &str, cwd: &str, cmd: &str| {
+            let p = serde_json::json!({ "tool_name": tool, "tool_input": { "command": cmd }, "cwd": cwd });
+            repo_guard("/w/app", "/home/u", &[], &sys, &guard_locked(), &fs, &p, false)
+        };
+        for cwd in ["/w/app", "/w/other"] {
+            assert_eq!(sink("Bash", cwd, "ls 2>/dev/null"), None, "{cwd}");
+            assert_eq!(sink("Bash", cwd, "git status >/dev/null 2>&1 && cat a.txt 2>/dev/fd/2"), None, "{cwd}");
+            assert_eq!(sink("PowerShell", cwd, "Get-ChildItem 2>$null"), None, "{cwd}");
+            assert_eq!(sink("PowerShell", cwd, "git status *> $NULL"), None, "{cwd}");
+        }
+        assert_eq!(guard_kind(&sink("Bash", "/w/other", "ls > /dev/nullx")), "ask");
+        assert_eq!(guard_kind(&sink("PowerShell", "/w/other", "Get-ChildItem > null.txt")), "ask");
         let no = |_: &str| false;
         let fs_no = GuardFs { exists: &no, writable: &yes, real: &same, var: &no_var };
         let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "rm /w/other/x" }, "cwd": "/w/app" });
