@@ -1604,8 +1604,7 @@ fn agent_spawn_inner(
         }
         args.push("--name".into());
         args.push(name.clone());
-        args.push("--permission-mode".into());
-        args.push(permission_mode.clone());
+        args.extend(permission_mode_args(&permission_mode));
         if !disallowed.is_empty() {
             args.push("--disallowedTools".into());
             args.push(disallowed.join(","));
@@ -1722,7 +1721,7 @@ fn agent_spawn_inner(
         ws,
         id: id.clone(),
         agent_session_id: uuid.clone(),
-        // Codex의 경로는 SessionStart 훅이 알려준다 (adopt_codex_session) — 재개면 DB에서 받은 값을 잇는다
+        // Codex의 경로는 SessionStart 훅이 알려준다 (adopt_session_id) — 재개면 DB에서 받은 값을 잇는다
         log_path: if codex {
             transcript.clone().unwrap_or_default()
         } else {
@@ -2005,8 +2004,8 @@ async fn agent_resume(
                         ws: workspace,
                         cwd,
                         name,
-                        permission_mode,
-                        disallowed: disallowed_tools,
+                        permission_mode: permission_mode.clone(),
+                        disallowed: disallowed_tools.clone(),
                         last_status: "dead".into(),
                         last_waiting: None,
                         pty_gen: 0,
@@ -2026,6 +2025,9 @@ async fn agent_resume(
         if restart_cli(&t.cli, cli.as_deref()).1 {
             return Err("엔진이 바뀌어 이전 대화를 재개할 수 없습니다 — 기동하면 새 엔진으로 새로 시작합니다".into());
         }
+        // 채택 세션(손기동)의 추적에는 기동 설정이 없다 — 슬롯(프런트)이 보낸 값으로 띄운다 (훅 점검 2번)
+        let (permission_mode, disallowed) =
+            if t.adopted { (permission_mode, disallowed_tools) } else { (t.permission_mode, t.disallowed) };
         kill_pty_for_restart(&app, &id);
         agent_spawn_inner(
             app,
@@ -2033,13 +2035,13 @@ async fn agent_resume(
             t.ws,
             t.cwd,
             t.name,
-            t.permission_mode,
-            t.disallowed,
+            permission_mode,
+            disallowed,
             cols,
             rows,
             uuid,
             true,
-            t.cli,
+            agent::normalize_cli(Some(&t.cli)),
             t.transcript,
             None,
         )
@@ -2050,8 +2052,21 @@ async fn agent_resume(
 /// 재시작 엔진 결정 (B82) — 프런트가 보낸 슬롯 엔진과 돌고 있는 엔진(추적 맵)이 다르면
 /// 엔진이 바뀐 것이다. 엔진 사이에는 대화를 이을 수 없다(재개 앵커의 형식이 다르다) —
 /// 그때는 새 엔진으로 새로 시작한다. 엔진을 안 보낸 옛 호출은 돌던 엔진 그대로.
+/// Claude 권한 모드 인자 — 빈 값은 싣지 않는다. Claude Code는 `--permission-mode ""`를 받으면 exit 1로 끝난다
+/// (2.1.349 실측). 채택 세션(손기동)의 추적에는 권한 모드가 없다 (훅 점검 2번)
+fn permission_mode_args(mode: &str) -> Vec<String> {
+    if mode.is_empty() {
+        Vec::new()
+    } else {
+        vec!["--permission-mode".into(), mode.into()]
+    }
+}
+
+/// 돌던 엔진도 정본으로 맞춰 비교한다 — 채택 세션의 추적은 엔진이 빈 값이고, 빈 값은 Claude다(normalize_cli).
+/// 예전엔 빈 값과 "claude"를 다른 엔진으로 보아 /clear 뒤 [재개]가 "엔진이 바뀌었다"로 막혔다 (훅 점검 2번)
 fn restart_cli(running: &str, requested: Option<&str>) -> (String, bool) {
-    let cli = requested.map_or_else(|| running.to_string(), |c| agent::normalize_cli(Some(c)));
+    let running = agent::normalize_cli(Some(running));
+    let cli = requested.map_or_else(|| running.clone(), |c| agent::normalize_cli(Some(c)));
     let switched = cli != running;
     (cli, switched)
 }
@@ -3085,6 +3100,12 @@ fn write_hook_settings(root: &Path, lang: &str) {
                 guard.clone()
             ],
             "PostToolUse": hook("PostToolUse"),
+            // Stop · PostToolUse가 오지 않는 끝 (훅 점검 3번) — 실패한 도구, API 오류로 끝난 턴, 세션 끝(/clear · 종료).
+            // 셋 다 지원 하한 2.1.316 바이너리에 있는 이벤트다(실측 2026-12-22). Esc 중단(Interrupt)은 2.1.316에 없어
+            // 싣지 않는다 — 모르는 이벤트는 경고와 함께 무시되고, Esc 뒤 idle은 레지스트리가 2초 안에 알린다
+            "PostToolUseFailure": hook("PostToolUseFailure"),
+            "StopFailure": hook("StopFailure"),
+            "SessionEnd": hook("SessionEnd"),
             "SubagentStart": hook("SubagentStart"),
             "SubagentStop": hook("SubagentStop"),
             // 승인함 (§13-4 · W2) — 앱의 [허용]·[거부]를 기다린다. 승인 창은 훅과 함께 떠 있어
@@ -3100,7 +3121,22 @@ fn write_hook_settings(root: &Path, lang: &str) {
         "permissions": { "allow": eqmux_allow_rules() }
     });
     let _ = std::fs::create_dir_all(root);
-    let _ = std::fs::write(root.join("hook-settings.json"), v.to_string());
+    write_settings_file(&root.join("hook-settings.json"), &v.to_string());
+}
+
+/// 엔진이 읽는 설정 파일 쓰기 (훅 점검 15번) — 내용이 같으면 쓰지 않고, 쓸 때는 옆 임시 파일에 쓴 뒤 이름을
+/// 바꾼다. 그 자리에서 다시 쓰면 그 순간 뜨는 claude가 반쯤 쓴 파일을 읽어 훅 · 경계가 통째로 빠질 수 있다.
+/// 이름 바꾸기가 안 되면(Windows에서 누가 열어 둔 순간) 그 자리에 쓴다
+fn write_settings_file(path: &Path, content: &str) {
+    if std::fs::read_to_string(path).is_ok_and(|old| old == content) {
+        return;
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, content).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::write(path, content);
 }
 
 /// 셸 페인의 `claude` 대리인 — 사람이 셸에서 손으로 띄운 Claude에도 저장소 경계 훅을 싣는다.
@@ -3118,9 +3154,9 @@ fn write_claude_shim(root: &Path, guard: &serde_json::Value, lang: &str) {
     let dir = root.join("shim");
     let rule = reply_language_rule(lang);
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(
-        root.join("guard-settings.json"),
-        serde_json::json!({ "hooks": { "PreToolUse": [guard] } }).to_string(),
+    write_settings_file(
+        &root.join("guard-settings.json"),
+        &serde_json::json!({ "hooks": { "PreToolUse": [guard] } }).to_string(),
     );
     // cmd: 지연 확장 대신 `call set` — 지연 확장은 인자(%*) 속 `!`를 먹는다.
     // U221(아래 sh와 같은 규칙) — 앞부분 비교는 `*` 치환으로 저장소 경로까지 떼고 다시 붙여 같은지 본다.
@@ -3898,6 +3934,35 @@ mod tests {
         assert_eq!(restart_cli("codex", Some("codex")), ("codex".to_string(), false));
         assert_eq!(restart_cli("codex", None), ("codex".to_string(), false));
         assert_eq!(restart_cli("claude", Some("weird")), ("claude".to_string(), false));
+        // 채택 세션의 빈 엔진은 Claude다 — /clear 뒤 [재개]가 "엔진이 바뀌었다"로 막히지 않는다 (훅 점검 2번)
+        assert_eq!(restart_cli("", Some("claude")), ("claude".to_string(), false));
+        assert_eq!(restart_cli("", None), ("claude".to_string(), false));
+        assert_eq!(restart_cli("", Some("codex")), ("codex".to_string(), true));
+    }
+
+    /// 훅 점검 15번 — 엔진이 읽는 설정 파일은 내용이 같으면 다시 쓰지 않고, 바뀌면 임시 파일을 거쳐 통째로 바꾼다
+    #[test]
+    fn settings_file_is_rewritten_only_when_it_changes() {
+        let dir = std::env::temp_dir().join(format!("eqmux-settings-{}", workspace::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("hook-settings.json");
+        super::write_settings_file(&p, "{\"a\":1}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"a\":1}");
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(old).unwrap();
+        super::write_settings_file(&p, "{\"a\":1}");
+        assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), old, "같은 내용은 쓰지 않는다");
+        super::write_settings_file(&p, "{\"a\":2}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"a\":2}");
+        assert!(!p.with_extension("json.tmp").exists(), "임시 파일이 남지 않는다");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 훅 점검 2번 — 빈 권한 모드는 인자에 싣지 않는다(Claude Code는 `--permission-mode ""`면 exit 1)
+    #[test]
+    fn empty_permission_mode_adds_no_flag() {
+        assert!(super::permission_mode_args("").is_empty());
+        assert_eq!(super::permission_mode_args("acceptEdits"), vec!["--permission-mode".to_string(), "acceptEdits".to_string()]);
     }
 
     /// 리사이즈 순번 가드 — 겹친 요청 중 마지막 것만 적용된다.
@@ -3983,6 +4048,11 @@ mod tests {
         }
         assert!(allow.iter().all(|r| !r.contains("eval") && !r.contains("click") && !r.contains("type")));
         assert!(allow.iter().all(|r| r.contains("(eqmux ")), "eqmux 밖의 명령은 열지 않는다");
+        // Stop · PostToolUse가 오지 않는 끝도 받는다 (훅 점검 3번). Interrupt는 지원 하한(2.1.316)이 모르는 이벤트라 싣지 않는다
+        for event in ["PostToolUseFailure", "StopFailure", "SessionEnd"] {
+            assert_eq!(v["hooks"][event][0]["hooks"][0]["command"], format!("eqmux _hook {event}"), "{event}");
+        }
+        assert!(v["hooks"].get("Interrupt").is_none());
         let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
         assert!(pre.iter().any(|h| h["hooks"][0]["command"] == "eqmux _hook PreToolUse" && h.get("matcher").is_none()));
         assert!(pre.iter().any(|h| h["hooks"][0]["command"] == "eqmux _guard"

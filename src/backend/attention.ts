@@ -87,7 +87,7 @@ export interface NotifyItem {
   session: string;
   workspace: string;
   /** app = 세션이 아닌 앱 알림(다른 도구 전역 지시 등) · conflict = 같은 파일 동시 편집 (0.6 W7) */
-  kind: "waiting" | "dead" | "report" | "turn" | "message" | "app" | "conflict" | "cli-version" | "escalate"; // cli-version = 엔진 CLI가 최소 버전보다 낮다 (W2)
+  kind: "waiting" | "dead" | "report" | "turn" | "message" | "app" | "conflict" | "cli-version" | "escalate" | "hooks"; // cli-version = 엔진 CLI가 최소 버전보다 낮다 (W2) · hooks = 턴이 시작됐는데 훅이 한 번도 오지 않았다 (agent.rs hooks_silent)
   title: string;
   body: string;
   ts: number;

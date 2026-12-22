@@ -84,6 +84,11 @@ pub struct Tracked {
     pub cli_version: Option<String>,
     /// 엔진 버전이 검증 범위 밖 (FR-D-62) — 레지스트리 저하(degraded)와 따로 들고, 방송에서 합친다
     pub version_gap: Option<VersionGap>,
+    /// 레지스트리가 처음 busy를 쓴 시각 epoch ms — 훅 감시(훅 점검 6번)의 기준. 턴이 시작됐으면 UserPromptSubmit
+    /// 훅이 왔어야 한다. 0 = 아직 턴이 없었다
+    pub turn_seen_ms: i64,
+    /// 훅이 한 번도 오지 않는다고 이미 알렸다 (훅 점검 6번) — 세션마다 한 번
+    pub hooks_warned: bool,
 }
 
 /// 상태 판정 근거 (§4) — 무엇이(event) 언제(ts, epoch ms) 이 상태로 바꿨나.
@@ -112,12 +117,16 @@ pub struct RateLimit {
     pub resets_at: Option<i64>,
 }
 
-/// 승인함 한 줄 (C2) — 도구명, 원문 요약, 응답 종류(질문·계획은 페인에서만 답한다)
-#[derive(Clone, Serialize, PartialEq, Debug)]
+/// 승인함 한 줄 (C2) — 도구명, 원문 요약, 응답 종류(질문·계획은 페인에서만 답한다).
+/// agent는 그 도구를 부른 에이전트(서브에이전트의 agent_id, 본체는 빈 값)다 — 화면에는 싣지 않고
+/// 같은 호출인지 가리는 데만 쓴다 (훅 점검 4번)
+#[derive(Clone, Serialize, PartialEq, Debug, Default)]
 pub struct PendingTool {
     pub tool: String,
     pub input: String,
     pub kind: &'static str,
+    #[serde(skip)]
+    pub agent: String,
 }
 
 // ── 실행 엔진 (M37) — 관리 기동이 되는 CLI는 둘: Claude Code(기본)와 Codex ──
@@ -129,7 +138,7 @@ pub struct PendingTool {
 //     stdin JSON에 session_id·transcript_path·cwd·hook_event_name이 오고, Stop에는
 //     last_assistant_message가 실린다. SessionStart 출력의 hookSpecificOutput.additionalContext는
 //     Claude와 똑같이 컨텍스트로 들어간다 — `eqmux _hook`이 그대로 통한다.
-//   · --session-id가 없다. 스레드 id는 Codex가 정하고 SessionStart 훅이 알려준다 (adopt_codex_session).
+//   · --session-id가 없다. 스레드 id는 Codex가 정하고 SessionStart 훅이 알려준다 (adopt_session_id).
 //   · --append-system-prompt의 자리는 `-c developer_instructions='…'`다.
 //   · 도구 서브프로세스 환경은 shell_environment_policy가 거른다 (KEY·SECRET·TOKEN 포함 변수 제외가
 //     기본) — EQMUX_TOKEN을 `shell_environment_policy.set`으로 명시 재주입해야 `eqmux send`가 선다.
@@ -351,15 +360,21 @@ pub struct AgentRt {
     registry_cache: Mutex<RegistryCache>,
     /// 최근 편집 (§13-1) — "ws\n정규화 경로" → 세션 → 마지막 편집 ms. EDIT_WINDOW_MS 지난 것은 편집마다 걷힌다
     recent_edits: Mutex<HashMap<String, HashMap<String, i64>>>,
-    /// 승인함 응답 대기 (§13-4 · Q1(b)) — 세션 → (도구명, 대기 표식, 훅 연결 스레드에 답을 넘길 끝).
+    /// 승인함 응답 대기 (§13-4 · Q1(b)) — 세션 → 에이전트마다 한 칸(ApprovalWait).
     /// 끝을 버리면(remove) 기다리던 훅이 "결정 없음"으로 풀려 페인의 승인 창이 그대로 쓰인다
-    approvals: Mutex<HashMap<String, ApprovalWait>>,
+    approvals: Mutex<HashMap<String, Vec<ApprovalWait>>>,
     /// 세션 → (맡은 임무, 조회 시각 ms) — 비용 증분을 붙일 임무 (§13-6, MISSION_CACHE_MS)
     mission_cache: Mutex<HashMap<String, (Option<String>, i64)>>,
 }
 
-/// 승인함 대기 하나 — (도구명, 대기 표식, 답을 넘길 끝)
-type ApprovalWait = (String, u64, std::sync::mpsc::Sender<bool>);
+/// 승인함 대기 하나 — 기다리는 도구 원문, 내 대기의 표식, 훅 연결 스레드에 답을 넘길 끝.
+/// 세션 안에서 에이전트(본체 · 서브에이전트)마다 한 칸이다 — 병렬 서브에이전트의 요청이 서로를 밀어내지 않고,
+/// [허용]은 사람이 본 원문과 같은 칸에만 간다 (훅 점검 4번)
+struct ApprovalWait {
+    pending: PendingTool,
+    id: u64,
+    tx: std::sync::mpsc::Sender<bool>,
+}
 
 /// 레지스트리 파일별 (수정 시각, 크기) → 파싱 결과. 둘이 같으면 다시 읽지 않는다.
 /// 파싱 실패도 기억한다 — 손상 파일을 2초마다 다시 읽지 않게. 사라진 파일은 스캔마다 걷힌다
@@ -525,8 +540,17 @@ fn record_is_current(started_at_ms: Option<i64>, proc_start_ms: Option<i64>) -> 
     }
 }
 
+/// Claude Code 설정 폴더 — CLAUDE_CONFIG_DIR가 있으면 그곳 (훅 점검 16번). 가드(cli.rs guard_main)와 같은 규칙이다.
+/// 앱이 띄우는 claude는 앱의 환경을 물려받으므로(sanitize_pty_env는 이 변수를 지우지 않는다) 둘이 같은 곳을 본다
+fn claude_dir() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".claude"))
+}
+
 fn sessions_dir() -> PathBuf {
-    home().join(".claude").join("sessions")
+    claude_dir().join("sessions")
 }
 
 /// 트랜스크립트 경로 (§10.3) — Claude Code의 projects 디렉터리 명명 규칙과 일치해야 한다.
@@ -542,7 +566,7 @@ pub fn transcript_path(cwd: &str, uuid: &str) -> PathBuf {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        home().join(".claude").join("projects").join(escaped)
+        claude_dir().join("projects").join(escaped)
     };
     fs::canonicalize(cwd)
         .ok()
@@ -1192,6 +1216,8 @@ pub enum HookEffect {
     Ask(&'static str),
     Activity(Option<String>),
     SubagentDelta(i64),
+    /// 턴이 Stop 없이 끝났다(API 오류 — StopFailure). 쉬는 상태로 내리되 완료 알림은 내지 않는다 (훅 점검 3번)
+    Ended,
     Ignore,
 }
 
@@ -1204,13 +1230,15 @@ pub fn hook_effect(event: &str, payload: &serde_json::Value) -> HookEffect {
                 None => HookEffect::Activity(tool.map(str::to_string)),
             }
         }
-        "PostToolUse" => HookEffect::Activity(None),
+        // 실패한 도구는 PostToolUse 대신 PostToolUseFailure로 끝난다 — 끝난 것은 같다 (훅 점검 3번)
+        "PostToolUse" | "PostToolUseFailure" => HookEffect::Activity(None),
         "SubagentStart" => HookEffect::SubagentDelta(1),
         "SubagentStop" => HookEffect::SubagentDelta(-1),
         // Codex 승인 프롬프트 (M37) — 사람이 이 페인에서 답해야 풀린다. 답이 들어오면 그 도구의
         // PreToolUse(허용) 또는 다음 이벤트가 Activity로 와서 busy로 되돌린다 (unstick).
         "PermissionRequest" => HookEffect::Ask(WAIT_PERMISSION),
-        "Notification" if is_idle_notice(payload) => HookEffect::Ignore,
+        "StopFailure" => HookEffect::Ended,
+        "Notification" if !notice_waits(payload) => HookEffect::Ignore,
         e => match hook_status(e) {
             Some(s) => HookEffect::Status(s),
             None => HookEffect::Ignore,
@@ -1218,18 +1246,25 @@ pub fn hook_effect(event: &str, payload: &serde_json::Value) -> HookEffect {
     }
 }
 
-/// Claude의 Notification은 두 갈래다 — 사람이 답해야 풀리는 프롬프트(권한·다이얼로그)와,
-/// 턴이 끝나고 ~60초 입력이 없을 때 오는 유휴 안내("Claude is waiting for your input").
-/// 유휴 안내를 waiting으로 올리면 쉬는 에이전트가 승인 대기로 뜨고, 인박스는 "턴이 끝나면
-/// 전달"로 묶이는데 다음 전이가 영영 오지 않는다 (B67). notification_type이 없는 옛 버전은 문구로 본다
-fn is_idle_notice(payload: &serde_json::Value) -> bool {
+/// Claude의 Notification 가운데 사람이 답해야 풀리는 것만 대기로 올린다 — 허용 목록이다 (훅 점검 5번).
+/// 유휴 안내(idle_prompt, 턴이 끝나고 ~60초 입력이 없을 때)를 waiting으로 올리면 쉬는 에이전트가 승인 대기로
+/// 뜨고, 인박스는 "턴이 끝나면 전달"로 묶이는데 다음 전이가 영영 오지 않는다 (B67). 완료 · 인증 · 한도 ·
+/// 플러그인 안내와 모르는 새 종류도 같은 일을 만든다. 그래서 고른 종류만 올리고 나머지는 상태를 바꾸지 않는다 —
+/// 진짜 대기는 레지스트리(1차 소스)도 잡는다. agent_needs_input은 동작을 실측하기 전이라 올리지 않는다.
+/// notification_type이 없는 옛 버전은 문구로 본다
+fn notice_waits(payload: &serde_json::Value) -> bool {
     match payload.get("notification_type").and_then(|v| v.as_str()) {
-        Some(kind) => matches!(kind, "idle_prompt" | "auth_success"),
-        None => payload
+        Some(kind) => matches!(kind, "permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog"),
+        None => !payload
             .get("message")
             .and_then(|m| m.as_str())
             .is_some_and(|m| m.contains("waiting for your input")),
     }
+}
+
+/// 서브에이전트가 낸 훅인가 — 입력에 agent_id가 실린다
+fn from_subagent(payload: &serde_json::Value) -> bool {
+    payload.get("agent_id").and_then(|v| v.as_str()).is_some_and(|a| !a.is_empty())
 }
 
 /// Notification 원문 → 대기 문맥. 권한 프롬프트는 우리 어휘로 바꾼다 — 원문 그대로면 한국어
@@ -1269,10 +1304,18 @@ fn apply_effect(
             let waiting = (*status == "waiting")
                 .then(|| payload.get("message").and_then(|m| m.as_str()).map(notification_waiting))
                 .flatten();
-            t.asking = false; // 턴 경계(Stop·UserPromptSubmit)를 넘었다 — 프롬프트는 닫혔다
+            // 턴 경계(Stop·UserPromptSubmit)를 넘었다 — 프롬프트는 닫혔다. 대기 알림(Notification)은 경계가
+            // 아니다: 질문 · 계획 대기의 고정을 여기서 풀면 레지스트리의 busy가 '응답 대기'를 덮는다 (훅 점검 9번)
+            if *status != "waiting" {
+                t.asking = false;
+            }
             // 턴 길이 — 시작은 처음 busy가 된 때(레지스트리가 먼저 busy로 올렸어도 여기서 찍는다),
             // 끝은 Stop. 중간의 승인 대기도 턴의 일부다
             match *status {
+                // 쉬다가 들어온 입력이면 새 턴이다 — 시작 시각을 새로 찍는다. Esc로 멈춘 앞 턴은 Stop이 없어
+                // 시각이 남고, 그대로 이으면 짧은 턴도 30초를 넘겨 가짜 '턴 완료'가 난다 (훅 점검 3번).
+                // 턴 중에 끼어든 입력(busy · waiting)은 앞 시각을 잇는다
+                "busy" if !matches!(t.last_status.as_str(), "busy" | "waiting") => t.busy_since = Some(now),
                 "busy" => {
                     t.busy_since.get_or_insert(now);
                 }
@@ -1315,8 +1358,10 @@ fn apply_effect(
             // degraded(레지스트리 없음) 모드에선 이 전이가 없으면 다음 Stop까지 "승인 대기"로 남는다
             let unstick = t.last_status == "waiting";
             t.asking = false; // 답이 들어왔거나(PostToolUse) 다른 도구가 시작됐다
-            if tool.is_some() {
-                t.busy_since.get_or_insert(now); // UserPromptSubmit을 놓쳤어도 도구가 돌면 턴 중이다
+            // UserPromptSubmit을 놓쳤어도 도구가 돌면 턴 중이다. 서브에이전트의 도구는 턴 시작으로 보지 않는다 —
+            // 턴이 끝난 뒤에도 배경 서브에이전트는 돌고, 그 시각이 남으면 다음 짧은 턴이 30초를 넘긴 것으로 잰다 (훅 점검 10번)
+            if tool.is_some() && !from_subagent(payload) {
+                t.busy_since.get_or_insert(now);
             }
             if t.activity == *tool && !unstick {
                 return None;
@@ -1338,6 +1383,22 @@ fn apply_effect(
             }
             t.subagents = next;
             Some(true)
+        }
+        HookEffect::Ended => {
+            // 끝나지 못한 턴 — 시작 시각만 지우고 완료로 세지 않는다. 프롬프트도 함께 닫혔다
+            t.asking = false;
+            t.busy_since = None;
+            t.turn_done = false;
+            if t.last_status == "idle" && t.last_waiting.is_none() {
+                return None;
+            }
+            t.last_status = "idle".into();
+            t.status_ms = now;
+            t.last_waiting = None;
+            t.hook_ms = now; // P-3 — 훅이 더 신선하다는 표식
+            t.activity = None;
+            t.subagents = 0;
+            Some(false)
         }
         HookEffect::Ignore => None,
     }
@@ -1509,23 +1570,59 @@ pub fn pending_of(payload: &serde_json::Value) -> Option<PendingTool> {
         _ => "tool",
     };
     let input = tool_summary(payload.get("tool_input").unwrap_or(&serde_json::Value::Null));
-    Some(PendingTool { tool: tool.into(), input, kind })
+    let agent = payload.get("agent_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    Some(PendingTool { tool: tool.into(), input, kind, agent })
+}
+
+/// 같은 도구 호출인가 (훅 점검 4번) — 이름과 부른 에이전트가 같고, 도구 승인은 원문 요약까지 같다.
+/// 권한 요청 입력에는 tool_use_id가 없어 원문으로 가린다 — 이름만 보면 병렬로 도는 다른 Bash를 같은 것으로 본다.
+/// 질문 · 계획은 에이전트마다 하나만 떠 있고 답이 원문에 붙을 수 있어 원문은 보지 않는다.
+/// agent_id가 한쪽에만 있으면(권한 요청에 안 실리는 버전) 에이전트는 보지 않는다
+fn same_call(a: &PendingTool, b: &PendingTool) -> bool {
+    a.tool == b.tool
+        && (a.agent.is_empty() || b.agent.is_empty() || a.agent == b.agent)
+        && (a.kind != "tool" || a.input == b.input)
+}
+
+/// 승인 · 질문 · 계획을 기다리는 동안 온 다른 도구 호출의 훅인가 (순수 함수, 훅 점검 4번) — 병렬 도구나
+/// 서브에이전트가 돈다. 그 훅이 승인함 원문을 덮거나 waiting을 busy로 풀면, 카드는 사람이 보지 않은 명령을 보이고
+/// 페인은 승인을 기다리는데 '작업 중'으로 뜬다. 다른 에이전트의 호출은 늘 남의 것이다. 같은 에이전트의 다른
+/// 호출은 병렬 도구일 수도, 거부 뒤 넘어간 것일 수도 있다 — 레지스트리가 있는 Claude만 남의 것으로 본다
+/// (넘어갔으면 레지스트리가 2초 안에 busy로 푼다, apply_registry). 레지스트리가 없는 Codex · 저하 모드는 종전대로
+/// 다음 도구를 답이 끝난 신호로 받는다
+fn other_call_while_asking(t: &Tracked, event: &str, payload: &serde_json::Value) -> bool {
+    if !t.asking || !matches!(event, "PreToolUse" | "PostToolUse" | "PostToolUseFailure") {
+        return false;
+    }
+    let (Some(asked), Some(call)) = (t.pre_tool.as_ref(), pending_of(payload)) else { return false };
+    !same_call(asked, &call) && (asked.agent != call.agent || (!is_codex(&t.cli) && !t.degraded))
 }
 
 /// 훅 한 건이 남기는 부연 — 마지막 도구 원문과 생존 신호 (순수 함수). 반환: 멈춤이 방금 풀렸다.
-/// PostToolUse는 같은 도구일 때만 지운다 — 병렬 도구 중 먼저 끝난 것이 승인 대기 중인 것을 지우지 않게
+/// 도구가 끝나면 같은 호출일 때만 지운다 — 병렬 도구 중 먼저 끝난 것이 승인 대기 중인 것을 지우지 않게
 fn note_hook(t: &mut Tracked, event: &str, payload: &serde_json::Value, now: i64) -> bool {
     match event {
         "PreToolUse" | "PermissionRequest" => t.pre_tool = pending_of(payload),
-        "PostToolUse" => {
-            let tool = payload.get("tool_name").and_then(|v| v.as_str());
-            if t.pre_tool.as_ref().is_some_and(|p| Some(p.tool.as_str()) == tool) {
+        "PostToolUse" | "PostToolUseFailure" => {
+            let done = pending_of(payload);
+            if t.pre_tool.as_ref().zip(done.as_ref()).is_some_and(|(p, d)| same_call(p, d)) {
                 t.pre_tool = None;
             }
         }
-        "Stop" | "UserPromptSubmit" => t.pre_tool = None,
+        "Stop" | "StopFailure" | "UserPromptSubmit" => t.pre_tool = None,
+        // 세션이 끝났다(/clear · 종료) — 떠 있던 프롬프트도 함께 닫혔다. 상태는 바꾸지 않는다: 종료면 곧 dead가 오고,
+        // 여기서 idle로 내리면 닫히는 페인에 인박스를 주입한다
+        "SessionEnd" => {
+            t.pre_tool = None;
+            t.asking = false;
+        }
         _ => {}
     }
+    note_signal(t, event, now)
+}
+
+/// 생존 신호 (A5) — 어떤 훅이든 왔다. 반환: 멈춤이 방금 풀렸다
+fn note_signal(t: &mut Tracked, event: &str, now: i64) -> bool {
     t.signal_ms = now;
     t.last_hook = Some((event.to_string(), now));
     std::mem::take(&mut t.stalled)
@@ -1555,7 +1652,7 @@ fn approval_output(allow: bool) -> serde_json::Value {
 /// IPC 훅 연결 스레드에서 부른다 (apply_hook 다음) — 앱의 [허용]·[거부]를 기다렸다가 훅 출력을 돌려준다.
 /// None = 결정 없음(페인에서 답했다, 턴이 끝났다, 시한, Codex) → 훅은 아무것도 내지 않는다
 pub fn wait_approval(app: &AppHandle, session: &str, payload: &serde_json::Value) -> Option<serde_json::Value> {
-    let tool = payload.get("tool_name")?.as_str()?.to_string();
+    let pending = pending_of(payload)?;
     let rt: tauri::State<AgentRt> = app.state();
     let codex = rt
         .by_uuid
@@ -1567,55 +1664,103 @@ pub fn wait_approval(app: &AppHandle, session: &str, payload: &serde_json::Value
     }
     let (tx, rx) = channel();
     let id = next_seq(); // 내 대기의 표식 — 시한 정리 때 새 대기를 걷지 않게
-    // 같은 세션의 이전 대기는 여기서 버려진다(끝이 덮어써져 drop) — 그 훅은 결정 없이 풀린다
-    rt.approvals.lock().ok()?.insert(session.to_string(), (tool, id, tx));
+    put_approval(&mut *rt.approvals.lock().ok()?, session, ApprovalWait { pending, id, tx });
     let allow = rx.recv_timeout(APPROVAL_WAIT).ok();
     if allow.is_none() {
         if let Ok(mut a) = rt.approvals.lock() {
-            if a.get(session).is_some_and(|(_, i, _)| *i == id) {
-                a.remove(session);
-            }
+            take_approvals(&mut a, session, |w| w.id == id);
         }
     }
     allow.map(approval_output)
 }
 
+/// 대기 한 칸을 넣는다 (순수 함수) — 같은 에이전트의 이전 대기는 여기서 버려진다(끝이 drop되어 그 훅은 결정
+/// 없이 풀린다). 다른 에이전트(병렬 서브에이전트)의 대기는 그대로 둔다 (훅 점검 4번)
+fn put_approval(a: &mut HashMap<String, Vec<ApprovalWait>>, session: &str, w: ApprovalWait) {
+    let slots = a.entry(session.to_string()).or_default();
+    slots.retain(|old| old.pending.agent != w.pending.agent);
+    slots.push(w);
+}
+
+/// 조건에 맞는 대기를 꺼낸다 (순수 함수) — 꺼낸 끝을 버리면 그 훅은 결정 없이 풀린다. 빈 세션 칸은 지운다
+fn take_approvals(a: &mut HashMap<String, Vec<ApprovalWait>>, session: &str, hit: impl Fn(&ApprovalWait) -> bool) -> Vec<ApprovalWait> {
+    let Some(slots) = a.get_mut(session) else { return Vec::new() };
+    let (out, keep): (Vec<_>, Vec<_>) = std::mem::take(slots).into_iter().partition(|w| hit(w));
+    if keep.is_empty() {
+        a.remove(session);
+    } else {
+        a.insert(session.to_string(), keep);
+    }
+    out
+}
+
 /// 대기 중인 훅을 놓는다 — 페인에서 답했거나 턴이 넘어갔다 (note_hook 다음, apply_hook에서)
 fn release_approval(app: &AppHandle, session: &str, event: &str, payload: &serde_json::Value) {
-    // 턴 경계, 또는 같은 도구가 끝났다(= 페인에서 허용했다). 병렬로 도는 다른 도구의 끝은 놓지 않는다
-    if !matches!(event, "Stop" | "UserPromptSubmit" | "SessionEnd" | "PostToolUse" | "PostToolUseFailure") {
-        return;
-    }
-    let tool = payload.get("tool_name").and_then(|v| v.as_str());
     let rt: tauri::State<AgentRt> = app.state();
     if let Ok(mut a) = rt.approvals.lock() {
-        if a.get(session).is_some_and(|(t, _, _)| tool.is_none() || tool == Some(t.as_str())) {
-            a.remove(session);
-        }
+        released_by(&mut a, session, event, payload);
     };
 }
 
-/// 승인함 [허용]·[거부] (C2). 누르는 순간 다시 본다 — 그 세션이 아직 같은 도구로 waiting이고
-/// 훅이 기다리고 있어야 한다. 아니면 아무것도 하지 않는다.
+/// 이 훅으로 놓이는 대기 (순수 함수). 반환한 끝은 버려진다
+fn released_by(a: &mut HashMap<String, Vec<ApprovalWait>>, session: &str, event: &str, payload: &serde_json::Value) -> Vec<ApprovalWait> {
+    match event {
+        // 턴 경계 · 세션 끝 — 떠 있던 승인 창은 모두 닫혔다
+        "Stop" | "StopFailure" | "UserPromptSubmit" | "SessionEnd" => take_approvals(a, session, |_| true),
+        // 그 서브에이전트가 끝났다 — 그 에이전트의 대기만 놓는다
+        "SubagentStop" => match payload.get("agent_id").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
+            Some(agent) => take_approvals(a, session, |w| w.pending.agent == agent),
+            None => Vec::new(),
+        },
+        // 같은 호출이 끝났다(= 페인에서 허용했다). 병렬로 도는 다른 호출의 끝은 놓지 않는다 — 이름이 같아도
+        // 원문이 다르다 (훅 점검 4번). 입력을 못 읽은 끝도 놓지 않는다(예전엔 도구 이름이 없다고 아무 대기나 놓았다)
+        "PostToolUse" | "PostToolUseFailure" => match pending_of(payload) {
+            Some(done) => take_approvals(a, session, |w| same_call(&w.pending, &done)),
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// 사람이 카드에서 본 도구 · 원문과 같은 대기를 꺼낸다 (순수 함수, 훅 점검 4번). 없으면 그 이유 —
+/// NO_HOOK(기다리는 훅이 없다) · OTHER_TOOL(다른 호출을 기다린다). 맞지 않는 대기는 그대로 둔다:
+/// 맞는 카드에서 다시 답하거나 페인에서 답한다
+fn take_seen(a: &mut HashMap<String, Vec<ApprovalWait>>, session: &str, tool: &str, input: &str) -> Result<ApprovalWait, &'static str> {
+    let slots = a.get_mut(session).filter(|s| !s.is_empty()).ok_or("NO_HOOK")?;
+    let i = slots
+        .iter()
+        .position(|w| w.pending.kind == "tool" && w.pending.tool == tool && w.pending.input == input)
+        .ok_or("OTHER_TOOL")?;
+    let w = slots.remove(i);
+    if slots.is_empty() {
+        a.remove(session);
+    }
+    Ok(w)
+}
+
+/// 승인함 [허용]·[거부] (C2). 누르는 순간 다시 본다 — 그 세션이 아직 waiting이고, 사람이 카드에서 본
+/// 도구 · 원문(seen_tool · seen_input)을 훅이 기다리고 있어야 한다. 아니면 아무것도 하지 않는다 —
+/// 이름만 같은 다른 명령을 허용하지 않는다 (훅 점검 4번).
 /// reason 코드: NOT_WAITING(이미 답했거나 상태가 바뀜) · OTHER_TOOL(다른 도구를 기다림) ·
 /// NO_HOOK(훅 대기가 없다 — Codex, 질문·계획, 훅 이전에 뜬 세션: 페인에서 답한다)
 #[tauri::command]
-pub fn approval_respond(app: AppHandle, session: String, allow: bool) -> serde_json::Value {
+pub fn approval_respond(app: AppHandle, session: String, allow: bool, seen_tool: String, seen_input: String) -> serde_json::Value {
     let fail = |reason: &str| serde_json::json!({ "ok": false, "reason": reason });
     let rt: tauri::State<AgentRt> = app.state();
-    let pending = rt.by_uuid.lock().ok().and_then(|m| {
-        let t = m.get(&current_uuid(&m, &session)?)?;
-        (t.last_status == "waiting").then(|| t.pre_tool.clone()).flatten()
+    let waiting = rt.by_uuid.lock().ok().is_some_and(|m| {
+        current_uuid(&m, &session).and_then(|u| m.get(&u)).is_some_and(|t| t.last_status == "waiting")
     });
-    let Some(pending) = pending else { return fail("NOT_WAITING") };
-    let Ok(mut a) = rt.approvals.lock() else { return fail("NO_HOOK") };
-    let Some((tool, _, tx)) = a.remove(&session) else { return fail("NO_HOOK") };
-    if tool != pending.tool || pending.kind != "tool" {
-        return fail("OTHER_TOOL"); // 꺼낸 끝은 버린다 — 맞지 않는 대기는 페인에서 답한다
+    if !waiting {
+        return fail("NOT_WAITING");
     }
-    match tx.send(allow) {
-        Ok(()) => serde_json::json!({ "ok": true }),
-        Err(_) => fail("NOT_WAITING"), // 훅이 방금 시한으로 풀렸다
+    let taken = match rt.approvals.lock() {
+        Ok(mut a) => take_seen(&mut a, &session, &seen_tool, &seen_input),
+        Err(_) => Err("NO_HOOK"),
+    };
+    match taken.map(|w| w.tx.send(allow)) {
+        Ok(Ok(())) => serde_json::json!({ "ok": true }),
+        Ok(Err(_)) => fail("NOT_WAITING"), // 훅이 방금 시한으로 풀렸다
+        Err(reason) => fail(reason),
     }
 }
 
@@ -1708,13 +1853,21 @@ pub fn record_recap(app: &AppHandle, session: &str, payload: &serde_json::Value)
     let text = match from_payload {
         Some(t) => t,
         None => {
+            // 훅이 알려준 트랜스크립트가 정본이다 — 설정 폴더(CLAUDE_CONFIG_DIR) · 폴더 이름 규칙이 어긋나도 맞는다 (훅 점검 16번)
+            let given = payload
+                .get("transcript_path")
+                .and_then(|v| v.as_str())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from);
             let rt: tauri::State<AgentRt> = app.state();
-            let (cwd, uuid) = {
+            let (cwd, uuid, codex) = {
                 let map = rt.by_uuid.lock().ok()?;
-                current_uuid(&map, session)
-                    .and_then(|u| map.get(&u).map(|t| (t.cwd.clone(), u)))
+                current_uuid(&map, session).and_then(|u| map.get(&u).map(|t| (t.cwd.clone(), u, is_codex(&t.cli))))
             }?;
-            recap_from_transcript(&transcript_path(&cwd, &uuid))?
+            if codex {
+                return None; // Codex의 롤아웃은 형식이 다르다 — 요약은 last_assistant_message에서만 받는다
+            }
+            recap_from_transcript(&given.unwrap_or_else(|| transcript_path(&cwd, &uuid)))?
         }
     };
     let (ws, _) = crate::session_origin(app, session)?;
@@ -1732,12 +1885,14 @@ pub fn record_recap(app: &AppHandle, session: &str, payload: &serde_json::Value)
     Some(text)
 }
 
-/// Codex 세션 id 채택 (M37) — Codex에는 --session-id가 없어 스폰 때 앱이 발급한 uuid는 자리표시일
-/// 뿐이다. SessionStart 훅 payload의 session_id(스레드 id)와 transcript_path(롤아웃)가 진짜 앵커라,
-/// 여기서 추적을 그 id로 옮기고 agent_session 매핑(FR-D-24)을 갱신한다. 재개(`codex resume <id>`)는
-/// 같은 id로 다시 오므로 키는 그대로고 경로만 새로 받는다. Claude는 payload의 id가 발급 uuid와
-/// 같고 cli도 다르므로 여기서 아무것도 하지 않는다.
-fn adopt_codex_session(app: &AppHandle, session: &str, payload: &serde_json::Value) {
+/// 엔진이 알려준 세션 id 채택 — SessionStart 훅 payload의 session_id로 추적의 닻을 옮기고 agent_session
+/// 매핑(FR-D-24)을 갱신한다. 추적은 통째로 옮긴다: 엔진 · 권한 모드 · 막은 도구 · 관리 기동 표식이 남아야
+/// [권한 변경 재시작] · [재개]가 같은 대화를 잇는다.
+/// · Codex (M37) — --session-id가 없어 스폰 때 앱이 발급한 uuid는 자리표시일 뿐이다. session_id(스레드 id)와
+///   transcript_path(롤아웃)가 진짜 앵커다. 재개(`codex resume <id>`)는 같은 id로 다시 오므로 키는 그대로고 경로만 새로 받는다.
+/// · Claude (훅 점검 2번) — 평소엔 payload의 id가 발급 uuid와 같아 아무것도 하지 않는다. /clear · /resume은
+///   같은 프로세스에서 id를 바꾼다 — 예전엔 2초 스캔이 이것을 채택 세션으로 바꿔 기동 설정을 잃었다
+fn adopt_session_id(app: &AppHandle, session: &str, payload: &serde_json::Value) {
     let Some(sid) = payload
         .get("session_id")
         .and_then(|v| v.as_str())
@@ -1754,16 +1909,23 @@ fn adopt_codex_session(app: &AppHandle, session: &str, payload: &serde_json::Val
     let mut out = None;
     if let Ok(mut map) = rt.by_uuid.lock() {
         let Some(cur) = current_uuid(&map, session) else { return };
-        if !map.get(&cur).is_some_and(|t| is_codex(&t.cli)) {
+        if !map.get(&cur).is_some_and(|t| reanchors(t, &cur, sid)) {
             return;
         }
         let Some(mut t) = map.remove(&cur) else { return };
-        if transcript.is_some() {
+        let codex = is_codex(&t.cli);
+        if codex && transcript.is_some() {
             t.transcript = transcript.clone();
         }
         t.seq = next_seq();
         let evt = evt_of(&t, sid);
-        out = Some((t.ws.clone(), t.transcript.clone(), evt));
+        // 재개 앵커의 기록 경로 — Codex는 롤아웃 경로, Claude는 훅이 알려준 트랜스크립트(없으면 규칙으로 지은 경로)
+        let log_path = if codex {
+            t.transcript.clone().unwrap_or_default()
+        } else {
+            transcript.clone().unwrap_or_else(|| transcript_path(&t.cwd, sid).to_string_lossy().into_owned())
+        };
+        out = Some((t.ws.clone(), log_path, evt));
         map.insert(sid.to_string(), t);
     }
     let Some((ws, log_path, evt)) = out else { return };
@@ -1772,16 +1934,30 @@ fn adopt_codex_session(app: &AppHandle, session: &str, payload: &serde_json::Val
         ws,
         id: session.to_string(),
         agent_session_id: sid.to_string(),
-        log_path: log_path.unwrap_or_default(),
+        log_path,
         resumable: evt.resumable,
     });
     // 앵커가 바뀌었을 뿐 상태 전이가 아니다 — 피드·알림 없이 방송만 (activity와 같은 규칙)
     let _ = app.emit_to("main", "agent-state", evt);
 }
 
+/// SessionStart의 session_id로 닻을 옮길 추적인가 (순수 함수). Codex는 늘 — 발급 uuid는 자리표시다(M37).
+/// Claude는 앱이 띄운 추적의 id가 바뀌었을 때만 — /clear · /resume은 같은 프로세스에서 새 id로 SessionStart를
+/// 다시 낸다 (훅 점검 2번). 같은 id(기동 · 재개 · compact)는 그대로, 채택 세션은 2초 스캔이 레지스트리로 따라간다
+fn reanchors(t: &Tracked, cur: &str, sid: &str) -> bool {
+    if is_codex(&t.cli) {
+        return true;
+    }
+    cur != sid && !t.adopted && t.last_status != "dead"
+}
+
 /// 훅 한 건을 추적에 싣는다 (순수 함수) — 부연(note_hook) → 효과(apply_effect) → 전이면 근거를 찍는다.
 /// Ignore인 이벤트도 생존 신호다 (A5) — 멈춤이 풀렸으면 효과가 없어도 조용히 방송한다
 fn hook_step(t: &mut Tracked, event: &str, effect: &HookEffect, payload: &serde_json::Value, now: i64) -> Option<bool> {
+    // 기다리는 동안 온 다른 도구 호출 — 기다리는 원문도 상태도 그대로 두고 생존 신호로만 받는다 (훅 점검 4번)
+    if other_call_while_asking(t, event, payload) {
+        return note_signal(t, event, now).then_some(true);
+    }
     let unstalled = note_hook(t, event, payload, now);
     let out = apply_effect(t, effect, payload, now);
     if out == Some(false) {
@@ -1791,9 +1967,10 @@ fn hook_step(t: &mut Tracked, event: &str, effect: &HookEffect, payload: &serde_
 }
 
 pub fn apply_hook(app: &AppHandle, session: &str, event: &str, payload: &serde_json::Value) {
-    // Codex의 진짜 세션 id는 여기서 처음 알게 된다 (M37) — 상태 반영보다 먼저 앵커를 옮긴다
+    // Codex의 진짜 세션 id는 여기서 처음 알게 된다 (M37). Claude는 /clear · /resume 뒤 새 id가 여기로 온다
+    // (훅 점검 2번) — 상태 반영보다 먼저 앵커를 옮긴다
     if event == "SessionStart" {
-        adopt_codex_session(app, session, payload);
+        adopt_session_id(app, session, payload);
         // 엔진 버전 하한 (§4) — 이 세션의 엔진으로 한 번 본다. 빈 cli는 Claude다
         let rt: tauri::State<AgentRt> = app.state();
         let cli = rt
@@ -2078,6 +2255,71 @@ fn keep_on_adopt(t: &Tracked, adopting: &str) -> bool {
     t.app_session != adopting || t.last_status == "starting"
 }
 
+/// 같은 PTY(gen)에서 앱이 띄운 그 페인의 추적 (순수 함수) — 그 claude가 같은 프로세스에서 id만 바꿨으면
+/// (/clear · /resume) 새 레지스트리 id로 채택될 때 이것의 기동 설정을 잇는다 (훅 점검 2번)
+fn spawned_on(map: &HashMap<String, Tracked>, app_session: &str, gen: u64) -> Option<Tracked> {
+    map.values()
+        .filter(|t| t.app_session == app_session && t.pty_gen == gen && !t.adopted && t.last_status != "dead")
+        .max_by_key(|t| t.seq)
+        .cloned()
+}
+
+/// 기동 설정(엔진 · 권한 모드 · 막은 도구 · 엔진 버전)과 관리 기동 표식을 잇는다 — 잃으면 [권한 변경 재시작]이
+/// 새 대화로 뜨고 [재개]가 "엔진이 바뀌었다"로 막힌다. 앱이 띄운 프로세스 그대로라 끝나면 PTY 종료가 dead로 닫는다
+fn inherit_spawn(t: &mut Tracked, from: Tracked) {
+    t.cli = from.cli;
+    t.permission_mode = from.permission_mode;
+    t.disallowed = from.disallowed;
+    t.cli_version = from.cli_version;
+    t.version_gap = from.version_gap;
+    // 훅 감시의 기준도 잇는다 — 새 추적이 '훅이 한 번도 안 왔다'로 보이지 않게
+    t.turn_seen_ms = from.turn_seen_ms;
+    t.last_hook = from.last_hook;
+    t.hooks_warned = from.hooks_warned;
+    t.adopted = false;
+}
+
+/// 훅 감시 여유 — 턴이 시작되고 이만큼 지나도 훅이 하나도 없으면 알린다. 훅은 보통 1초 안에 온다(훅 시한 5초)
+const HOOKS_SILENT_MS: i64 = 20_000;
+
+/// 관리 기동한 Claude에서 훅이 한 번도 오지 않았다 (순수 함수, 훅 점검 6번) — 레지스트리로는 턴이 시작됐는데
+/// UserPromptSubmit을 비롯한 훅이 하나도 없다. 턴 완료 알림 · 승인함 · 역할 주입 · 저장소 경계가 통째로 빠진 것이다:
+/// disableAllHooks · 관리 설정의 allowManagedHooksOnly · PATH에 eqmux 없음. 기준은 기동 시각이 아니라 턴 시작이다 —
+/// SessionStart가 언제 오는지는 엔진 버전 · 폴더 신뢰 창 · MCP 연결에 달렸지만, 프롬프트를 내면 훅이 늘 먼저 돈다.
+/// 채택 세션(손기동)은 훅이 없는 게 정상이고, Codex는 레지스트리가 없어 턴 시작을 모른다. 세션마다 한 번
+fn hooks_silent(t: &Tracked, now: i64) -> bool {
+    !t.adopted
+        && !t.hooks_warned
+        && !is_codex(&t.cli)
+        && t.last_status != "dead"
+        && t.last_hook.is_none()
+        && t.turn_seen_ms > 0
+        && now - t.turn_seen_ms >= HOOKS_SILENT_MS
+}
+
+/// 훅이 오지 않는 세션 알림 — 알림 센터에 그 세션 이름으로 한 건. 엔진 버전 알림처럼 읽음으로 접히지 않는다
+/// (notify-item kind "hooks" — AppBar itemRead)
+fn warn_hooks_silent(app: &AppHandle, session: &str) {
+    let en = crate::setting_str(app, "language").as_deref() == Some("en");
+    let (title, body) = if en {
+        (
+            "Claude Code hooks are not arriving",
+            "A turn started in this session, but no Claude Code hook has arrived. Turn-done notices, the approval inbox, \
+             role context and the repository boundary may be off — check disableAllHooks in Claude settings, \
+             allowManagedHooksOnly in managed settings, and that eqmux is on PATH.",
+        )
+    } else {
+        (
+            "Claude Code 훅이 오지 않습니다",
+            "이 세션에서 턴이 시작됐는데 Claude Code 훅이 한 번도 오지 않았습니다. 턴 완료 알림 · 승인함 · 역할 주입 · \
+             저장소 경계가 꺼져 있을 수 있습니다 — Claude 설정의 disableAllHooks, 관리 설정의 allowManagedHooksOnly, \
+             PATH의 eqmux를 확인하세요.",
+        )
+    };
+    emit_item(app, session, "hooks", title, body, false);
+    crate::diag::write(&format!("HOOKS-SILENT {session}"));
+}
+
 /// 레지스트리 레코드 → 추적 상태 갱신 판정 — 2초 재스캔의 정본 (AppHandle 없이 도는 순수 함수).
 /// 반환 true면 상태가 바뀌었다 = 방송 대상.
 fn apply_registry(
@@ -2100,8 +2342,16 @@ fn apply_registry(
     // 다만 idle은 턴이 끝났다는 뜻이고, 그러면 프롬프트도 이미 닫혔다 — 여기서 고정을 푼다.
     // 이 출구가 없으면 답을 받은 PostToolUse 훅을 놓친 세션이 영영 waiting에 굳고,
     // 재스캔이 통째로 막혀 idle 전이가 안 나가니 인박스(M3)도 영영 배출되지 않는다.
+    // 권한 승인 창은 다르다 — 레지스트리도 그동안 waiting으로 쓰고, 페인에서 답하면 busy로 바꾼다. 그때 고정을
+    // 푼다: 대기 알림이 고정을 풀지 않게 된 뒤로(훅 점검 9번), 페인에서 허용한 긴 명령이 끝날 때까지 '승인 대기'로 남지 않게
     if t.asking {
-        if rec_status != Some("idle") {
+        let permission = t.pre_tool.as_ref().is_some_and(|p| p.kind == "tool");
+        let release = match rec_status {
+            Some("idle") => true,
+            Some("waiting") | None => false,
+            Some(_) => permission,
+        };
+        if !release {
             return false;
         }
         t.asking = false;
@@ -2116,6 +2366,9 @@ fn apply_registry(
     t.last_waiting = waiting;
     t.status_ms = mtime_ms; // 레지스트리가 그 상태를 쓴 시각 (B19)
     t.reason = reason("registry", mtime_ms, None);
+    if t.last_status == "busy" && t.turn_seen_ms == 0 {
+        t.turn_seen_ms = mtime_ms; // 처음 시작된 턴 — 훅 감시의 기준 (훅 점검 6번, hooks_silent)
+    }
     if t.last_status == "idle" {
         t.activity = None; // 턴 종료 부연 정리 — 훅 경로(apply_effect)와 같은 규칙
         t.subagents = 0;
@@ -2201,6 +2454,21 @@ fn scan(app: &AppHandle) {
     for evt in stalls {
         let _ = app.emit_to("main", "agent-state", evt); // 상태 전이가 아니라 배지 — 피드·알림 없이 방송만
     }
+    // 훅 감시 (훅 점검 6번) — 관리 기동한 Claude에서 훅이 한 번도 오지 않으면 그 세션으로 한 번 알린다
+    let silent: Vec<String> = match rt.by_uuid.lock() {
+        Ok(mut map) => map
+            .values_mut()
+            .filter(|t| hooks_silent(t, now))
+            .map(|t| {
+                t.hooks_warned = true;
+                t.app_session.clone()
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    for session in silent {
+        warn_hooks_silent(app, &session);
+    }
     let Ok(entries) = entries else { return };
     let found = match rt.registry_cache.lock() {
         Ok(mut cache) => read_registry(entries, &mut cache),
@@ -2241,6 +2509,8 @@ fn scan(app: &AppHandle) {
                 if !record_is_current(rec.started_at, crate::job::process_start_ms(pid)) {
                     continue;
                 }
+                // 같은 PTY에서 앱이 띄운 claude가 id만 바꿨다(/clear · /resume) — SessionStart 훅을 놓쳤을 때의 뒷길이다
+                let spawned = spawned_on(&map, &app_session, gen);
                 // 같은 페인의 직전 추적은 걷어낸다 — 한 페인의 상태가 둘로 갈리지 않게
                 map.retain(|_, t| keep_on_adopt(t, &app_session));
                 // session_origin과 같은 우선순위(추적 맵 → 원점 → 폴백)를 잠금 재진입 없이 편다.
@@ -2277,24 +2547,25 @@ fn scan(app: &AppHandle) {
                     ..Default::default()
                 });
                 let name = app_session.split('@').next().unwrap_or(&app_session).to_string();
-                map.insert(
-                    uuid.clone(),
-                    Tracked {
-                        app_session,
-                        ws,
-                        cwd,
-                        name,
-                        last_status: status,
-                        last_waiting: waiting,
-                        reason: reason("registry", *mtime_ms, Some("adopted".into())),
-                        status_ms: *mtime_ms, // 채택 시점이 아니라 그 상태가 된 시각 (B19)
-                        pty_gen: gen, // 페인이 죽으면 on_pty_exit이 dead로 닫을 수 있게
-                        seq,
-                        adopted: true,
-                        pid: Some(pid),
-                        ..Default::default()
-                    },
-                );
+                let mut t = Tracked {
+                    app_session,
+                    ws,
+                    cwd,
+                    name,
+                    last_status: status,
+                    last_waiting: waiting,
+                    reason: reason("registry", *mtime_ms, Some("adopted".into())),
+                    status_ms: *mtime_ms, // 채택 시점이 아니라 그 상태가 된 시각 (B19)
+                    pty_gen: gen, // 페인이 죽으면 on_pty_exit이 dead로 닫을 수 있게
+                    seq,
+                    adopted: true,
+                    pid: Some(pid),
+                    ..Default::default()
+                };
+                if let Some(from) = spawned {
+                    inherit_spawn(&mut t, from);
+                }
+                map.insert(uuid.clone(), t);
             }
         }
     }
@@ -2856,6 +3127,232 @@ mod tests {
         let mut t = tracked("idle");
         assert_eq!(apply_effect(&mut t, &effect, &perm, 1_000), TRANSITION);
         assert_eq!(t.last_waiting.as_deref(), Some(super::WAIT_PERMISSION)); // 원문 영어가 배지에 섞이지 않는다 (U29)
+    }
+
+    /// 훅 점검 5번 — 사람이 답해야 풀리는 알림만 대기로 올린다. 완료 · 인증 · 한도 · 플러그인 안내와 모르는 새 종류는
+    /// 상태를 바꾸지 않는다 — waiting으로 올리면 B67처럼 인박스가 '답한 뒤 전달'에 묶인다
+    #[test]
+    fn only_prompt_notifications_become_waiting() {
+        let n = |kind: &str| serde_json::json!({ "notification_type": kind, "message": "x" });
+        for kind in ["permission_prompt", "elicitation_dialog", "elicitation_url_dialog"] {
+            assert!(matches!(hook_effect("Notification", &n(kind)), HookEffect::Status("waiting")), "{kind}");
+        }
+        for kind in [
+            "idle_prompt", "auth_success", "auth_storage_failure", "elicitation_complete", "elicitation_response",
+            "agent_needs_input", "agent_completed", "quota_auto_resume_fired", "quota_auto_resume_stale",
+            "quota_auto_resume_disabled", "plugin_notification", "something_new",
+        ] {
+            assert!(matches!(hook_effect("Notification", &n(kind)), HookEffect::Ignore), "{kind}");
+        }
+        // notification_type이 없는 옛 버전은 문구로 — 유휴 안내만 거른다
+        let old = serde_json::json!({ "message": "Claude needs your permission to use Bash" });
+        assert!(matches!(hook_effect("Notification", &old), HookEffect::Status("waiting")));
+    }
+
+    /// 훅 점검 3번 — 실패한 도구는 PostToolUseFailure로, API 오류로 끝난 턴은 StopFailure로 끝난다(Stop · PostToolUse는
+    /// 오지 않는다). 끝은 끝이다: 승인 대기를 풀고 턴을 쉬는 상태로 내린다. 끝나지 못한 턴은 완료 알림을 내지 않는다
+    #[test]
+    fn failed_tools_and_failed_turns_still_end() {
+        assert!(matches!(hook_effect("PostToolUseFailure", &nil()), HookEffect::Activity(None)));
+        assert!(matches!(hook_effect("SessionEnd", &nil()), HookEffect::Ignore), "세션 끝은 상태를 바꾸지 않는다 — 종료면 dead가 온다");
+        let mut t = tracked("idle");
+        apply_effect(&mut t, &submit(), &nil(), 0);
+        let ended = hook_effect("StopFailure", &nil());
+        assert_eq!(apply_effect(&mut t, &ended, &nil(), 60_000), TRANSITION);
+        assert_eq!((t.last_status.as_str(), t.turn_done, t.busy_since), ("idle", false, None));
+        assert_eq!(apply_effect(&mut t, &ended, &nil(), 61_000), SILENT);
+        // 페인에서 허용한 도구가 실패해도 승인 대기가 풀린다 — 예전엔 다음 도구가 시작될 때까지 '권한 승인 대기'였다
+        let mut t = tracked("busy");
+        let bash = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "make" } });
+        super::hook_step(&mut t, "PermissionRequest", &hook_effect("PermissionRequest", &bash), &bash, 1_000);
+        assert_eq!(t.last_status, "waiting");
+        super::hook_step(&mut t, "PostToolUseFailure", &hook_effect("PostToolUseFailure", &bash), &bash, 2_000);
+        assert_eq!((t.last_status.as_str(), t.asking, t.pre_tool.is_none()), ("busy", false, true));
+        // 세션 끝(/clear)은 떠 있던 프롬프트를 닫는다
+        super::hook_step(&mut t, "PreToolUse", &pre("AskUserQuestion"), &serde_json::json!({ "tool_name": "AskUserQuestion" }), 3_000);
+        assert!(t.asking);
+        super::hook_step(&mut t, "SessionEnd", &hook_effect("SessionEnd", &nil()), &nil(), 4_000);
+        assert!(!t.asking && t.pre_tool.is_none());
+    }
+
+    /// 훅 점검 3번 — Esc로 멈춘 턴은 Stop이 없다(레지스트리만 idle을 알린다). 다음 짧은 턴이 앞 턴의 시작 시각부터
+    /// 재어져 가짜 '턴 완료'가 나지 않는다. 턴 중에 끼어든 입력은 앞 시각을 잇는다
+    #[test]
+    fn a_short_turn_after_esc_is_not_done() {
+        let mut t = tracked("idle");
+        apply_effect(&mut t, &submit(), &nil(), 0);
+        assert!(apply_registry(&mut t, Some("idle"), None, 40_000));
+        apply_effect(&mut t, &submit(), &nil(), 50_000);
+        apply_effect(&mut t, &stop(), &nil(), 55_000);
+        assert!(!t.turn_done, "5초짜리 턴이다");
+        apply_effect(&mut t, &submit(), &nil(), 100_000);
+        apply_effect(&mut t, &submit(), &nil(), 120_000);
+        apply_effect(&mut t, &stop(), &nil(), 131_000);
+        assert!(t.turn_done, "끼어든 입력이 턴을 새로 세지 않는다");
+    }
+
+    /// 훅 점검 10번 — 턴이 끝난 뒤에도 도는 배경 서브에이전트의 도구는 턴 시작으로 세지 않는다
+    #[test]
+    fn subagent_tools_do_not_start_a_turn() {
+        let mut t = tracked("idle");
+        let sub = serde_json::json!({ "tool_name": "Bash", "agent_id": "a1" });
+        apply_effect(&mut t, &hook_effect("PreToolUse", &sub), &sub, 1_000);
+        assert_eq!(t.busy_since, None);
+        let main = serde_json::json!({ "tool_name": "Bash" });
+        apply_effect(&mut t, &hook_effect("PreToolUse", &main), &main, 2_000);
+        assert_eq!(t.busy_since, Some(2_000));
+    }
+
+    /// 훅 점검 9번 — 대기 알림은 턴 경계가 아니다. 질문 · 계획 대기의 고정을 풀면 레지스트리의 busy가 '응답 대기'를 덮는다.
+    /// 권한 승인 창은 레지스트리도 waiting으로 쓰다가 페인에서 답하면 busy로 바꾼다 — 그때 푼다
+    #[test]
+    fn a_waiting_notice_keeps_the_prompt_pinned() {
+        let notice = serde_json::json!({ "notification_type": "elicitation_dialog", "message": "Claude needs your input" });
+        let mut t = tracked("busy");
+        apply_effect(&mut t, &pre("AskUserQuestion"), &nil(), 1_000);
+        apply_effect(&mut t, &hook_effect("Notification", &notice), &notice, 2_000);
+        assert!(t.asking);
+        assert!(!apply_registry(&mut t, Some("busy"), None, 3_000));
+        assert_eq!(t.last_status, "waiting");
+        // 권한 승인 — 알림(약 6초 뒤)이 와도 고정은 그대로고, 레지스트리의 busy(페인에서 허용)가 푼다
+        let bash = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "npm test" } });
+        let perm = serde_json::json!({ "notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash" });
+        let mut t = tracked("busy");
+        super::hook_step(&mut t, "PermissionRequest", &hook_effect("PermissionRequest", &bash), &bash, 1_000);
+        super::hook_step(&mut t, "Notification", &hook_effect("Notification", &perm), &perm, 7_000);
+        assert!(t.asking);
+        assert!(!apply_registry(&mut t, Some("waiting"), Some("permission prompt"), 7_500));
+        assert!(apply_registry(&mut t, Some("busy"), None, 9_000));
+        assert_eq!((t.last_status.as_str(), t.asking), ("busy", false));
+    }
+
+    /// 훅 점검 4번 — A의 권한 요청 뒤 병렬 서브에이전트 B의 도구 훅이 와도 카드는 A를 보이고 waiting도 그대로다.
+    /// A가 끝나야(같은 호출의 PostToolUse) 풀린다
+    #[test]
+    fn the_approval_card_keeps_the_asked_call() {
+        let call = |cmd: &str, agent: &str| serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "agent_id": agent });
+        let step = |t: &mut Tracked, event: &str, p: &serde_json::Value, now: i64| super::hook_step(t, event, &hook_effect(event, p), p, now);
+        let (a, b) = (call("rm -rf dist", "s1"), call("npm test", "s2"));
+        let mut t = tracked("busy");
+        step(&mut t, "PreToolUse", &a, 1);
+        step(&mut t, "PermissionRequest", &a, 2);
+        for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
+            step(&mut t, event, &b, 3);
+            assert_eq!(t.last_status, "waiting", "{event}");
+            assert_eq!(super::evt_of(&t, "u").pending_tool.map(|p| p.input).as_deref(), Some("rm -rf dist"), "{event}");
+        }
+        // 같은 에이전트의 다른 호출도 Claude에서는 남의 것이다 — 거부 뒤 넘어갔으면 레지스트리가 푼다
+        step(&mut t, "PreToolUse", &call("ls", "s1"), 4);
+        assert_eq!(t.last_status, "waiting");
+        assert_eq!(step(&mut t, "PostToolUse", &a, 5), TRANSITION);
+        assert_eq!((t.last_status.as_str(), t.asking, t.pre_tool.is_none()), ("busy", false, true));
+        // 레지스트리가 없는 Codex는 종전대로 같은 에이전트의 다음 도구를 답이 끝난 신호로 받는다
+        let shell = |cmd: &str| serde_json::json!({ "tool_name": "shell", "tool_input": { "command": cmd } });
+        let mut c = Tracked { cli: "codex".into(), ..tracked("busy") };
+        step(&mut c, "PermissionRequest", &shell("git push"), 1);
+        step(&mut c, "PreToolUse", &shell("git status"), 2);
+        assert_eq!(c.last_status, "busy");
+    }
+
+    /// 훅 점검 4번 — 승인 대기는 에이전트마다 한 칸이고, [허용]은 사람이 본 원문과 같은 칸에만 간다.
+    /// 이름만 같은 다른 명령의 끝은 남의 대기를 놓지 않는다
+    #[test]
+    fn approvals_match_the_seen_call() {
+        use super::{put_approval, released_by, take_seen, ApprovalWait, PendingTool};
+        let wait = |agent: &str, cmd: &str, id: u64| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let pending = PendingTool { tool: "Bash".into(), input: cmd.into(), kind: "tool", agent: agent.into() };
+            (ApprovalWait { pending, id, tx }, rx)
+        };
+        let s = "노엘@ws";
+        let mut a = HashMap::new();
+        let (w1, rx1) = wait("", "rm -rf dist", 1);
+        let (w2, _rx2) = wait("s2", "npm publish", 2);
+        put_approval(&mut a, s, w1);
+        put_approval(&mut a, s, w2);
+        assert_eq!(a[s].len(), 2, "다른 에이전트의 요청은 서로를 밀어내지 않는다");
+        // 카드에서 본 원문이 다르면 거절하고 대기는 그대로 둔다
+        assert_eq!(take_seen(&mut a, s, "Bash", "npm test").err(), Some("OTHER_TOOL"));
+        assert_eq!(take_seen(&mut a, "없는@ws", "Bash", "rm -rf dist").err(), Some("NO_HOOK"));
+        assert_eq!(a[s].len(), 2);
+        // 같은 이름 · 다른 원문의 끝은 놓지 않는다. 입력을 못 읽은 끝도. 같은 호출의 끝은 놓는다
+        let post = |cmd: &str, agent: &str| serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "agent_id": agent });
+        assert!(released_by(&mut a, s, "PostToolUse", &post("ls", "")).is_empty());
+        assert!(released_by(&mut a, s, "PostToolUse", &nil()).is_empty());
+        assert_eq!(released_by(&mut a, s, "PostToolUseFailure", &post("npm publish", "s2")).len(), 1);
+        // 본 원문과 같은 칸에만 답이 간다
+        let w = take_seen(&mut a, s, "Bash", "rm -rf dist").unwrap();
+        w.tx.send(true).unwrap();
+        assert_eq!(rx1.try_recv(), Ok(true));
+        assert!(a.is_empty(), "빈 세션 칸은 지운다");
+        // 같은 에이전트의 새 요청은 앞 대기를 대신하고(그 훅은 결정 없이 풀린다), 서브에이전트가 끝나면 그 칸만 놓는다
+        let (w3, rx3) = wait("s3", "a", 3);
+        let (w4, _rx4) = wait("s3", "b", 4);
+        let (w5, _rx5) = wait("", "c", 5);
+        put_approval(&mut a, s, w3);
+        put_approval(&mut a, s, w4);
+        put_approval(&mut a, s, w5);
+        assert!(rx3.recv().is_err(), "밀려난 대기의 끝은 버려졌다");
+        assert_eq!(released_by(&mut a, s, "SubagentStop", &serde_json::json!({ "agent_id": "s3" })).len(), 1);
+        assert_eq!(released_by(&mut a, s, "Stop", &nil()).len(), 1);
+        assert!(a.is_empty());
+    }
+
+    /// 훅 점검 2번 — /clear · /resume은 같은 프로세스에서 세션 id를 바꾼다. 앱이 띄운 추적은 SessionStart에서 새 id로
+    /// 닻을 옮긴다. 훅을 놓쳐 2초 스캔이 채택해도 같은 PTY의 관리 추적에서 기동 설정을 잇는다
+    #[test]
+    fn a_cleared_session_keeps_its_spawn_settings() {
+        use super::{inherit_spawn, reanchors, spawned_on};
+        let mut spawned = tracked("idle");
+        (spawned.permission_mode, spawned.disallowed, spawned.cli, spawned.pty_gen, spawned.seq) =
+            ("acceptEdits".into(), vec!["WebFetch".into()], "claude".into(), 7, 3);
+        assert!(reanchors(&spawned, "uuid-a", "uuid-b"), "id가 바뀌었다");
+        assert!(!reanchors(&spawned, "uuid-a", "uuid-a"), "기동 · 재개 · compact는 같은 id다");
+        assert!(!reanchors(&Tracked { adopted: true, ..spawned.clone() }, "uuid-a", "uuid-b"), "채택 세션은 스캔이 따라간다");
+        assert!(reanchors(&Tracked { cli: "codex".into(), ..tracked("starting") }, "x", "x"), "Codex는 늘 진짜 id를 받는다");
+        let mut map = HashMap::new();
+        map.insert("uuid-a".to_string(), spawned);
+        assert!(spawned_on(&map, "노엘@ws", 8).is_none(), "다른 PTY(다시 띄운 페인)는 잇지 않는다");
+        assert!(spawned_on(&map, "카이@ws", 7).is_none());
+        map.get_mut("uuid-a").unwrap().last_hook = Some(("Stop".into(), 9));
+        map.get_mut("uuid-a").unwrap().turn_seen_ms = 1;
+        let mut adopted = Tracked { adopted: true, pid: Some(42), ..tracked("idle") };
+        inherit_spawn(&mut adopted, spawned_on(&map, "노엘@ws", 7).unwrap());
+        assert_eq!(
+            (adopted.permission_mode.as_str(), adopted.disallowed.clone(), adopted.cli.as_str(), adopted.adopted, adopted.pid),
+            ("acceptEdits", vec!["WebFetch".to_string()], "claude", false, Some(42))
+        );
+        assert!(!super::hooks_silent(&adopted, 1_000_000), "이어받은 추적은 '훅이 한 번도 안 왔다'로 보이지 않는다");
+    }
+
+    /// 훅 점검 6번 — 관리 기동한 Claude에서 레지스트리로 턴이 시작되고 20초가 지나도 훅이 하나도 없으면 한 번 알린다.
+    /// 쉬기만 하는 동안(기동 · 폴더 신뢰 창 — SessionStart가 늦을 수 있다)과, 훅이 하나라도 왔거나 채택 · Codex ·
+    /// 끝난 세션은 알리지 않는다
+    #[test]
+    fn silent_hooks_are_flagged_once() {
+        use super::{apply_registry, hooks_silent, HOOKS_SILENT_MS};
+        let mut t = tracked("idle");
+        assert!(!hooks_silent(&t, 10 * HOOKS_SILENT_MS), "턴이 없으면 얼마가 지나도 알리지 않는다");
+        assert!(apply_registry(&mut t, Some("busy"), None, 1_000));
+        assert_eq!(t.turn_seen_ms, 1_000);
+        assert!(!hooks_silent(&t, 1_000 + HOOKS_SILENT_MS - 1));
+        assert!(hooks_silent(&t, 1_000 + HOOKS_SILENT_MS));
+        // 짧은 턴이 끝나고 다음 턴이 와도 기준은 처음 턴이다
+        assert!(apply_registry(&mut t, Some("idle"), None, 3_000));
+        assert!(apply_registry(&mut t, Some("busy"), None, 5_000));
+        assert_eq!(t.turn_seen_ms, 1_000);
+        assert!(hooks_silent(&t, 1_000 + HOOKS_SILENT_MS));
+        for other in [
+            Tracked { last_hook: Some(("SessionStart".into(), 2_000)), ..t.clone() },
+            Tracked { last_status: "dead".into(), ..t.clone() },
+            Tracked { adopted: true, ..t.clone() },
+            Tracked { cli: "codex".into(), ..t.clone() },
+            Tracked { turn_seen_ms: 0, ..t.clone() },
+        ] {
+            assert!(!hooks_silent(&other, 10 * HOOKS_SILENT_MS));
+        }
+        t.hooks_warned = true;
+        assert!(!hooks_silent(&t, 10 * HOOKS_SILENT_MS), "세션마다 한 번");
     }
 
     #[test]

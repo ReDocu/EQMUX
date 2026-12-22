@@ -457,8 +457,8 @@ fn to_line(req: &Req, token: Option<&str>) -> String {
         })),
         Req::Help(text) => text.clone(), // run이 파이프 전에 처리한다 — 여기 오지 않는다
         Req::Hook { session, event } => {
-            // 훅 입력(JSON)은 stdin으로 온다 — 64KB 상한으로 읽어 payload로 동봉
-            let payload = read_stdin_json();
+            // 훅 입력(JSON)은 stdin으로 온다 — 끝까지 읽고, 한 줄 상한에 들게 줄여 payload로 동봉
+            let payload = read_stdin_json().map(slim_hook_payload).unwrap_or_default();
             with_token(serde_json::json!({
                 "cmd": "hook", "session": session, "event": event, "payload": payload
             }))
@@ -471,7 +471,7 @@ fn to_line(req: &Req, token: Option<&str>) -> String {
             // 여기서 바로 찍는다 (앱 미실행이어도 상태 줄은 성립해야 한다).
             // 표시 모드가 off여도 payload는 그대로 앱에 보낸다 — 비용 수집(FR-D-19)은
             // 표시와 무관하게 계속 성립해야 하기 때문.
-            let payload = read_stdin_json();
+            let payload = read_stdin_json().unwrap_or_default();
             if let Some(line) = statusline_text(&payload, statusline_mode()) {
                 println!("{line}");
             }
@@ -550,10 +550,69 @@ fn statusline_text(payload: &serde_json::Value, mode: String) -> Option<String> 
     })
 }
 
-fn read_stdin_json() -> serde_json::Value {
-    let mut buf = String::new();
-    let _ = std::io::stdin().take(64 * 1024).read_to_string(&mut buf);
-    serde_json::from_str(&buf).unwrap_or(serde_json::Value::Null)
+/// 훅 stdin 상한 — 사고 방지용으로만 둔다. 예전 64KB 상한은 큰 Write · Edit 입력을 잘라 JSON이 깨졌고,
+/// 가드가 판정 없이 통과했다 (훅 점검 1번)
+const STDIN_MAX: u64 = 64 << 20;
+
+/// 훅 stdin을 끝까지 읽어 JSON으로 (훅 점검 1번). 못 읽었거나, 상한을 넘었거나, JSON이 아니면 None —
+/// 가드는 그때 묻기로 간다. 상한을 넘은 나머지도 읽어 버린다 — 쓰는 쪽(Claude Code)이 막히지 않게
+fn read_stdin_json() -> Option<serde_json::Value> {
+    read_json(&mut std::io::stdin().lock(), STDIN_MAX)
+}
+
+fn read_json(input: &mut impl Read, max: u64) -> Option<serde_json::Value> {
+    let mut buf = Vec::new();
+    input.take(max + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max {
+        let _ = std::io::copy(input, &mut std::io::sink());
+        return None;
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
+/// 앱에 보내는 훅 입력 — IPC 한 줄 상한(1MB, ipc.rs MAX_LINE) 안에 든다 (훅 점검 1번). 앱이 쓰는 것은 도구 이름 ·
+/// 원문 요약(명령 · 경로 · URL — 승인함에서 400자) · 세션 id · 대화 원문(prompt · last_assistant_message)이다.
+/// 도구 출력(tool_response)은 앱이 읽지 않아 뺀다. tool_input 안의 긴 문자열(Write content · Edit 문자열)은
+/// 앞부분만 남긴다 — 같은 입력은 늘 같게 줄어 PreToolUse · PermissionRequest · PostToolUse의 원문 요약이 맞는다
+fn slim_hook_payload(mut v: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    const INPUT_STR_MAX: usize = 2_000;
+    const TOP_STR_MAX: usize = 256 * 1024;
+    const LINE_BUDGET: usize = 900 * 1024;
+    fn clip(s: &mut String, max: usize) {
+        if s.len() > max {
+            let mut i = max;
+            while !s.is_char_boundary(i) {
+                i -= 1;
+            }
+            s.truncate(i);
+            s.push('…');
+        }
+    }
+    fn clip_all(v: &mut Value, max: usize) {
+        match v {
+            Value::String(s) => clip(s, max),
+            Value::Array(a) => a.iter_mut().for_each(|x| clip_all(x, max)),
+            Value::Object(o) => o.values_mut().for_each(|x| clip_all(x, max)),
+            _ => {}
+        }
+    }
+    let Some(obj) = v.as_object_mut() else { return v };
+    obj.remove("tool_response");
+    for (k, val) in obj.iter_mut() {
+        match val {
+            Value::String(s) => clip(s, TOP_STR_MAX),
+            _ if k == "tool_input" => clip_all(val, INPUT_STR_MAX),
+            _ => {}
+        }
+    }
+    // 그래도 넘으면(수백 칸짜리 MultiEdit 등) tool_input은 맨 윗단의 글자 칸만 남긴다 — 원문 요약이 쓰는 칸이다
+    if v.to_string().len() > LINE_BUDGET {
+        if let Some(input) = v.get_mut("tool_input").and_then(Value::as_object_mut) {
+            input.retain(|_, x| x.is_string());
+        }
+    }
+    v
 }
 
 /// 앱이 돌려준 오류 코드 → 사람·에이전트가 읽는 한 줄 (시안 T36ZZ). `to`는 사용자가 친 받는 사람,
@@ -781,10 +840,19 @@ fn guard_main() -> i32 {
     let var = |k: &str| std::env::var(k).ok();
     let fs = GuardFs { exists: &exists, writable: &writable, real: &real_path, var: &var };
     let guarded = guarded_places(&home, &claude);
-    if let Some(out) = repo_guard(&root, &home, &allow, &sys, &guarded, &fs, &read_stdin_json(), english()) {
+    if let Some(out) = guard_payload(read_stdin_json(), english(), |p| repo_guard(&root, &home, &allow, &sys, &guarded, &fs, p, english())) {
         println!("{out}");
     }
     0
+}
+
+/// 입력을 읽지 못하면 판정 없이 통과시키지 않는다 — 사람에게 묻는다 (훅 점검 1번). 도구 이름 없는 입력도 같다:
+/// 가드는 쓰기 · 셸 도구에만 걸리므로 이름은 늘 있어야 한다
+fn guard_payload(payload: Option<serde_json::Value>, en: bool, judge: impl FnOnce(&serde_json::Value) -> Option<String>) -> Option<String> {
+    match payload {
+        Some(p) if p["tool_name"].as_str().is_some() => judge(&p),
+        _ => Some(decision(Verdict::Unread, "", en)),
+    }
 }
 
 /// 보호 목록 (사용자 결정 2026-12-16) — 에이전트가 고치면 경계 · 권한이 꺼지거나 우회되는 곳. 사람이 승인해도
@@ -1635,6 +1703,8 @@ enum Verdict {
     ForceRemove(String),
     /// 보호 목록 — 경계 · 권한을 끄거나 우회할 수 있는 곳
     Guarded(String),
+    /// 훅 입력을 읽지 못했다(너무 크거나 JSON이 아니다) — 무엇을 하는지 모르니 사람에게 묻는다 (훅 점검 1번)
+    Unread,
 }
 
 /// 판정 본체 — 걸리면 PreToolUse 결정 JSON(묻기 ask · 거부 deny), 통과면 None. `allow`는 쓰기도 되는 곳(엔진 작업
@@ -1851,6 +1921,19 @@ fn decision(v: Verdict, root: &str, en: bool) -> String {
                  depend on it, so agents never change it — ask the human. Reading is fine."
             ),
         ),
+        (Verdict::Unread, false) => (
+            "ask",
+            "EQMUX 저장소 경계: 도구 입력을 읽지 못해(너무 크거나 형식이 다르다) 저장소 밖을 건드리는지 판정하지 못했다 \
+             — 내용을 페인에서 확인하고, 허용하면 이번 한 번 실행된다."
+                .to_string(),
+        ),
+        (Verdict::Unread, true) => (
+            "ask",
+            "EQMUX repository boundary: the tool input could not be read (too large or malformed), so it is unknown \
+             whether this touches anything outside the assigned repository — check it in the pane; allowing runs it \
+             this once."
+                .to_string(),
+        ),
     };
     serde_json::json!({
         "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": kind, "permissionDecisionReason": reason }
@@ -1982,6 +2065,29 @@ fn wait_reply(session: &str, token: Option<&str>, id: i64, en: bool) -> i32 {
     0
 }
 
+/// 앱 응답을 기다리는 상한 (훅 점검 12번) — 앱이 멈춰도 훅이 Claude의 훅 시한(5초, write_hook_settings)까지
+/// 매달려 도구 호출마다 5초씩 늦어지지 않게 그보다 짧게 끊는다. 권한 요청(PermissionRequest)은 사람의
+/// [허용] · [거부]를 기다리므로 상한이 없다. 사람이 부르는 명령(send · read · browser…)도 그대로 둔다
+fn reply_limit(req: &Req) -> Option<std::time::Duration> {
+    match req {
+        Req::Hook { event, .. } if event == "PermissionRequest" => None,
+        Req::Hook { .. } | Req::StatusLine { .. } => Some(std::time::Duration::from_secs(4)),
+        _ => None,
+    }
+}
+
+/// IPC 요청 한 번 — 상한이 있으면 다른 스레드에서 보내고 그만큼만 기다린다. 넘으면 실패로 본다
+/// (프로세스가 곧 끝나므로 남은 스레드도 함께 끝난다). 파이프 종류(Unix 소켓 · Windows 명명 파이프)와 무관하게 같다
+fn request_within(line: String, limit: Option<std::time::Duration>) -> std::io::Result<String> {
+    let Some(limit) = limit else { return crate::ipc::request(&line) };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::ipc::request(&line));
+    });
+    rx.recv_timeout(limit)
+        .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "EQMUX app did not answer in time")))
+}
+
 /// CLI 모드 본체 — 종료 코드 반환. _hook·_statusline은 어떤 실패에도 0
 /// (에이전트 흐름·상태 줄을 깨지 않는다).
 pub fn run(args: Vec<String>) -> i32 {
@@ -2022,7 +2128,7 @@ pub fn run(args: Vec<String>) -> i32 {
             println!("{ctx}");
         }
     }
-    match crate::ipc::request(&to_line(&req, token.as_deref())) {
+    match request_within(to_line(&req, token.as_deref()), reply_limit(&req)) {
         Ok(resp) => {
             let v: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
             if v["ok"].as_bool().unwrap_or(false) {
@@ -2521,6 +2627,76 @@ mod tests {
         // 작업 폴더가 밖이면 상대 대상은 밖이다
         let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "cp /w/other/a.md b.md" }, "cwd": "/w/other" });
         assert_eq!(guard_kind(&repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, &p, false)), "ask");
+    }
+
+    /// 훅 점검 1번 — stdin을 끝까지 읽는다. 64KB 넘는 입력도 판정하고, 읽지 못한 입력은 통과시키지 않고 묻는다
+    #[test]
+    fn guard_reads_large_input_and_asks_when_unreadable() {
+        let (allow, sys) = guard_dirs();
+        let yes = |_: &str| true;
+        let same = |p: &str| p.to_string();
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same, var: &no_var };
+        let judge = |p: &serde_json::Value| repo_guard("/w/app", "/home/u", &allow, &sys, &guard_locked(), &fs, p, false);
+        let read = |s: &str| read_json(&mut s.as_bytes(), STDIN_MAX);
+        // 70KB짜리 셸 시작 파일 쓰기 — 예전엔 64KB에서 잘려 판정 없이 통과했다
+        let cmd = format!("cat >> ~/.zshrc <<'EOF'\n{}\nEOF", "x".repeat(70_000));
+        let line = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": "/w/app" }).to_string();
+        assert!(line.len() > 64 * 1024);
+        assert_eq!(guard_kind(&guard_payload(read(&line), false, judge)), "deny");
+        // 잘린 JSON · 빈 입력 · 도구 이름이 없는 입력은 묻는다
+        assert_eq!(guard_kind(&guard_payload(read(&line[..64 * 1024]), false, judge)), "ask");
+        assert_eq!(guard_kind(&guard_payload(read(""), true, judge)), "ask");
+        assert_eq!(guard_kind(&guard_payload(read(r#"{"cwd":"/w/app"}"#), false, judge)), "ask");
+        let en = guard_payload(None, true, judge).unwrap();
+        assert!(en.contains("could not be read") && en.contains(r#""permissionDecision":"ask""#), "{en}");
+        // 상한을 넘은 입력은 읽지 않은 것으로 본다(나머지는 읽어 버린다)
+        let mut big = line.as_bytes();
+        assert!(read_json(&mut big, 1024).is_none());
+        assert!(big.is_empty());
+        // 평소 크기는 그대로 판정한다
+        let small = serde_json::json!({ "tool_name": "Write", "tool_input": { "file_path": "/w/app/a.md" }, "cwd": "/w/app" });
+        assert_eq!(guard_kind(&guard_payload(read(&small.to_string()), false, judge)), "allow");
+    }
+
+    /// 훅 점검 1번 — 앱에 보내는 훅 입력은 IPC 한 줄 상한(1MB) 안에 든다. 도구 출력은 빠지고 긴 원문은 앞부분만 남는다.
+    /// 같은 입력은 같게 줄어 PreToolUse · PermissionRequest · PostToolUse의 원문 요약이 서로 맞는다
+    #[test]
+    fn hook_payload_fits_one_ipc_line() {
+        let content = "가".repeat(400_000); // 1.2MB
+        let p = serde_json::json!({
+            "session_id": "s1", "tool_name": "Write",
+            "tool_input": { "file_path": "/w/app/big.txt", "content": content },
+            "tool_response": { "content": content },
+            "last_assistant_message": "recap: 끝",
+        });
+        let slim = slim_hook_payload(p.clone());
+        assert!(slim.to_string().len() < 1 << 20);
+        assert!(slim.get("tool_response").is_none());
+        assert_eq!((slim["session_id"].as_str(), slim["tool_input"]["file_path"].as_str()), (Some("s1"), Some("/w/app/big.txt")));
+        assert!(slim["tool_input"]["content"].as_str().unwrap().len() <= 2_000 + "…".len());
+        assert_eq!(slim["last_assistant_message"], "recap: 끝");
+        assert_eq!(slim, slim_hook_payload(p));
+        // 수백 칸짜리 MultiEdit도 상한 안으로 — 맨 윗단 글자 칸(경로)은 남는다
+        let edits: Vec<_> =
+            (0..600).map(|_| serde_json::json!({ "old_string": "a".repeat(1_500), "new_string": "b".repeat(1_500) })).collect();
+        let multi = slim_hook_payload(serde_json::json!({ "tool_name": "MultiEdit", "tool_input": { "file_path": "/w/app/x.rs", "edits": edits } }));
+        assert!(multi.to_string().len() < 1 << 20);
+        assert_eq!(multi["tool_input"]["file_path"], "/w/app/x.rs");
+        // 짧은 명령은 손대지 않는다
+        let bash = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "npm test" } });
+        assert_eq!(slim_hook_payload(bash.clone()), bash);
+    }
+
+    /// 훅 점검 12번 — 앱이 멈춰도 훅은 Claude의 훅 시한(5초) 전에 끝난다. 사람의 답을 기다리는 권한 요청과
+    /// 사람이 부르는 명령에는 상한이 없다
+    #[test]
+    fn hook_requests_have_reply_limit() {
+        let hook = |e: &str| Req::Hook { session: "s".into(), event: e.into() };
+        assert!(reply_limit(&hook("PreToolUse")).is_some_and(|d| d.as_secs() < 5));
+        assert!(reply_limit(&hook("UserPromptSubmit")).is_some_and(|d| d.as_secs() < 5));
+        assert!(reply_limit(&Req::StatusLine { session: "s".into() }).is_some());
+        assert!(reply_limit(&hook("PermissionRequest")).is_none());
+        assert!(reply_limit(&Req::Ping).is_none());
     }
 
     /// 시험용 경계 — 쓰기도 되는 곳(엔진·임시·/dev/null)과 도구가 사는 곳

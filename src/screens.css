@@ -7386,11 +7386,13 @@ label.inbox-pop-row {
   font-size: 10px;
 }
 
-/* 0.6 W7: 알림 센터 — 엔진 CLI 버전이 낮다 (W2 notify-item kind cli-version) */
-.bell-dot.cli-version {
+/* 0.6 W7: 알림 센터 — 엔진 CLI 버전이 낮다 (W2 notify-item kind cli-version) · 훅이 오지 않는다 (kind hooks) */
+.bell-dot.cli-version,
+.bell-dot.hooks {
   background: var(--eq-purple);
 }
-.bell-title.cli-version {
+.bell-title.cli-version,
+.bell-title.hooks {
   color: var(--eq-purple);
 }
 

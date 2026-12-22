@@ -272,13 +272,16 @@ export function stillWaitingFor(s: Pick<Session, "status" | "pendingTool"> | und
  *  ERROR=호출 자체가 실패했다 (B212 — 예전엔 NO_HOOK으로 바꿔 같은 문구가 나왔다) */
 export type ApprovalReason = "NOT_WAITING" | "OTHER_TOOL" | "NO_HOOK" | "ERROR";
 
-/** 답은 엔진의 권한 훅이 기다리다 받는다 (Q1 (b)) — 페인의 승인 창도 그대로 떠 있고, 먼저 온 답이 이긴다 */
+/** 답은 엔진의 권한 훅이 기다리다 받는다 (Q1 (b)) — 페인의 승인 창도 그대로 떠 있고, 먼저 온 답이 이긴다.
+ *  사람이 본 도구 · 원문도 함께 보낸다 — Rust는 훅이 기다리는 원문과 같을 때만 넘긴다 (훅 점검 4번: 이름만 같은
+ *  다른 명령이 허용되지 않게) */
 export async function approvalRespond(sessionId: string, seen: PendingTool, allow: boolean): Promise<{ ok: boolean; reason?: ApprovalReason }> {
   const s = backend.listSessions().find((x) => x.id === sessionId);
   if (!s || s.status !== "waiting") return { ok: false, reason: "NOT_WAITING" };
   if (!stillWaitingFor(s, seen)) return { ok: false, reason: "OTHER_TOOL" };
   if (!isTauri()) return { ok: false, reason: "NO_HOOK" };
-  return invoke<{ ok: boolean; reason?: ApprovalReason }>("approval_respond", { session: sessionId, allow }).catch(() => ({
+  const args = { session: sessionId, allow, seenTool: seen.tool, seenInput: seen.input };
+  return invoke<{ ok: boolean; reason?: ApprovalReason }>("approval_respond", args).catch(() => ({
     ok: false,
     reason: "ERROR" as const,
   }));
