@@ -1270,12 +1270,33 @@ fn seg_read_only(seg: &[String], ps: bool) -> bool {
         // 보여 주기만 할 때 — Finder에서 보이기(-R), 텍스트 편집기로 열기(-e·-t). 그냥 열면 `.command`·`.app`을
         // 실행할 수 있어 읽기로 치지 않는다
         "open" => has(&["-R", "-e", "-t"]),
+        "eqmux" => eqmux_read_only(args, ps),
         // `% { … }`의 블록은 다음 단계로 따로 검사된다. `% Delete`(이름으로 메서드 호출)는 막는다
         "foreach-object" | "%" => args.is_empty(),
         // `(…).Length` 같은 속성 읽기. 메서드 호출은 `(`가 붙어 여기 오지 않는다
         n if n.starts_with('.') && !n.ends_with('(') => args.is_empty(),
         _ if v.starts_with('$') => ps && !v.ends_with('('),
         n => READ_VERBS.contains(&n),
+    }
+}
+
+/// EQMUX 팀 통신 · 조회 (`eqmux send` · `report` · `who` · `read` …) — 앱 원장에만 쓰고 파일은 고치지 않는다.
+/// 본문은 대화라 다른 프로젝트 경로 · `~` · `../`가 적혀도 그 경로를 만지지 않는다(--file은 저장소 안 파일을
+/// 읽어 첨부만 한다 — messages::attach_file). 예전에는 읽기 목록에 없어 본문 속 밖 경로가 승인 창을 띄웠고,
+/// 다른 프로젝트 세션과 주고받는 보고 · 회신이 그 창에서 멈췄다. 하위 명령은 자동 승인 목록(eqmux_allow_rules)과 같다
+fn eqmux_read_only(args: &[String], ps: bool) -> bool {
+    // 큰따옴표 안의 명령 치환(`"$(…)"`, bash는 백틱도)은 본문이 아니라 실행이다 — 단계로 쪼개지지 않아 여기서 본다.
+    // 이것이 없으면 `eqmux send "@솔" "$(rm -rf 밖)"`이 승인 없이 돈다. 걸리면 예전처럼 밖 경로를 묻는다
+    if args.iter().any(|a| a.contains("$(") || (!ps && a.contains('`'))) {
+        return false;
+    }
+    match args.first().map(String::as_str) {
+        Some("send" | "report" | "who" | "list" | "read" | "ping" | "help" | "--help" | "-h") => true,
+        Some("browser") => matches!(
+            args.get(1).map(String::as_str),
+            Some("open" | "snapshot" | "get-text" | "back" | "forward" | "reload" | "console" | "network")
+        ),
+        _ => false,
     }
 }
 
@@ -2191,6 +2212,42 @@ mod tests {
         assert_eq!(console_cp(0, Some("x")), None);
         assert_eq!(console_cp(65001, None), None); // UTF-8 콘솔은 그대로 둔다
         assert_eq!(console_cp(0, Some("65001")), None);
+    }
+
+    /// 팀 통신은 파일을 고치지 않는다 (2026-12-22) — 본문 속 다른 프로젝트 경로 · `../` · `~`로 승인 창을 띄우면
+    /// 보고 · 회신이 거기서 멈춘다. 밖으로 가는 리다이렉트 · 함께 쓴 명령 · 명령 치환은 그대로 본다
+    #[test]
+    fn repo_guard_team_messages_are_not_writes() {
+        let (base, sys) = guard_dirs();
+        let yes = |_: &str| true;
+        let same = |p: &str| p.to_string();
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same, var: &no_var };
+        let run = |tool: &str, cmd: &str| {
+            let p = serde_json::json!({ "tool_name": tool, "tool_input": { "command": cmd }, "cwd": "/w/app" });
+            guard_kind(&repo_guard("/w/app", "/home/u", &base, &sys, &guard_locked(), &fs, &p, false))
+        };
+        let bash = |cmd: &str| run("Bash", cmd);
+        // 본문에 밖 경로가 적힌 메시지 · 보고 · 조회 — 읽기다
+        assert_eq!(bash(r#"eqmux send --to "@카이@app-b" "/w/app-b 에서 빌드 확인해 주세요""#), "allow");
+        assert_eq!(bash(r#"eqmux send --to "@솔" "../app-b 쪽 테스트 봐 주세요""#), "allow");
+        assert_eq!(bash(r#"eqmux report --done "결과는 ~ 아래에 두었습니다""#), "allow");
+        assert_eq!(bash(r#"eqmux send --type report --file .eqmux/notes/a.md "/w/app-b 요약""#), "allow");
+        assert_eq!(bash(r#"eqmux read "@카이@app-b" --grep /w/app-b"#), "allow");
+        assert_eq!(bash(r#"eqmux browser open "file:///w/other/index.html""#), "allow");
+        assert_eq!(run("PowerShell", r#"eqmux send --to "@카이@app-b" "C:/w/app-b 빌드 확인""#), "allow");
+        assert_eq!(run("PowerShell", r#"& "C:/Users/u/AppData/Local/EQMUX/eqmux.exe" send "@카이" "C:/w/app-b 확인""#), "allow");
+        // 쓰는 자리는 그대로 — 밖으로 가는 리다이렉트 · 함께 쓴 쓰기 · 지우기 · 보호 목록
+        assert_eq!(bash("eqmux who > /w/other/who.txt"), "ask");
+        assert_eq!(bash(r#"eqmux send "@솔" "x" && echo y > /w/other/a"#), "ask");
+        assert_eq!(bash(r#"eqmux send "@솔" "/w/other" ; rm -rf /w/other"#), "deny");
+        assert_eq!(bash(r#"eqmux send "@솔" "x" >> /home/u/.zshrc"#), "deny");
+        // 큰따옴표 안 명령 치환은 실행이다 — 예전처럼 묻는다
+        assert_eq!(bash(r#"eqmux send "@솔" "$(rm -rf /w/other)""#), "ask");
+        assert_eq!(bash("eqmux send \"@솔\" \"`rm -rf /w/other`\""), "ask");
+        assert_eq!(run("PowerShell", r#"eqmux send "@솔" "$(Remove-Item -Recurse C:/w/other)""#), "ask");
+        // 페이지를 바꾸는 브라우저 동작 · 내부 하위 명령은 읽기 목록이 아니다
+        assert_eq!(bash(r#"eqmux browser click "/w/other""#), "ask");
+        assert_eq!(bash("eqmux _hook Stop /w/other"), "ask");
     }
 
     /// 오판 고침 (2026-12-21 — 실제 승인 창 7건 중 5건) — heredoc 본문은 데이터, 명령 안 cd를 따라간다, 버전 확인은 읽기.
