@@ -7,12 +7,22 @@ import { feedTime } from "../backend/events";
 import { createGlobalFeed } from "../backend/feedPager";
 import { backend, MAX_OPEN_WORKSPACES } from "../backend/mock";
 import { isTauri, killPty, revealPath } from "../backend/pty";
-import { maxSlots, settings } from "../backend/settings";
+import { maxSlots, settings, settingsSaveable, updateSettings } from "../backend/settings";
 import { t, tErr, tf } from "../i18n";
 import { focusSession, jumpToSession, openPanel, setLastWorkspaceId, setOverlay, setView, tick, view } from "../state";
 import { Chip, ContextMenu, FeedMore, Identity, notify, PaneNoText, StopConfirm } from "../components/ui";
 import type { ChipTone } from "../components/ui";
-import { approvalExpired, approvalRespond, canRespondInline, canStartFresh, resumeAgent, startFresh } from "../backend/agent";
+import {
+  approvalRespond,
+  canStartFresh,
+  cardAnswerable,
+  cardExpired,
+  cardRunAllowable,
+  cardsOf,
+  resumeAgent,
+  startFresh,
+} from "../backend/agent";
+import type { ApprovalReason } from "../backend/agent";
 import { attentionRank, fmtAgo, inboxWaiting, urgentSenders } from "../backend/attention";
 import { awayCard, dismissAway } from "../backend/away";
 import { overBudget, spendText } from "../backend/budget";
@@ -34,6 +44,91 @@ const ghostSpan = (len: number): number =>
 /** 기다리는 이유 한 마디 — 도구 승인 · 질문 · 계획 승인. 상태 이름('응답 대기') 뒤에 붙는다 (U157). 모르면 빈 문자열 */
 const pendingKindText = (p: PendingTool | undefined): string =>
   p?.kind === "question" ? "질문 — 페인에서 고릅니다" : p?.kind === "plan" ? "계획 승인 — 페인에서 고릅니다" : p ? "도구 승인" : "";
+
+/** 기다리는 이유 — 카드가 있으면 카드의 종류, 없으면(샌드박스 · MCP 입력 · 레지스트리만 본 대기) 엔진이 준 문맥.
+ *  도구 승인이 여럿이면 건수로 (훅 점검 1번) */
+const waitWhy = (w: Session): string => {
+  const cards = cardsOf(w);
+  if (cards.length === 0) return w.waitingFor ? t(w.waitingFor) : "";
+  if (cards.length > 1 && cards.every((p) => p.kind === "tool")) return tf("도구 승인 {n}건", { n: cards.length });
+  return [...new Set(cards.map((p) => t(pendingKindText(p))))].join(" · ");
+};
+
+/** 승인 카드 한 장 (훅 점검 1번) — 훅이 기다리는 호출마다 한 장. 카드 객체를 통째로 받는다: 카드에 칸이 늘어도
+ *  (경계 사유 등) 여기서 그린다. 원문을 누르면 페인으로 간다 */
+function ApprovalCard(props: {
+  s: Session;
+  p: PendingTool;
+  answering: boolean;
+  onRespond: (allow: boolean, forRun?: boolean) => void;
+  onShare: (dir: string) => void;
+}) {
+  // 저장소 경계가 물은 호출 (경계 작업 6 · 10번) — 사유를 보이고, 후보 폴더가 있으면 [이 폴더 같이 쓰기]를 건다
+  const shareDir = () => props.p.boundary?.folders[0];
+  const runRules = () => props.p.runRules ?? [];
+  return (
+    <div class="wait-card">
+      <button
+        class="wait-row-go mono wait-row-tool"
+        title={props.p.input}
+        onClick={() => focusSession(props.s.workspaceId, props.s.id)}
+      >
+        {props.p.tool}: {props.p.input}
+      </button>
+      <Show when={props.p.boundary}>
+        {(b) => (
+          <div class="muted wait-row-why wait-row-boundary" title={b().reason}>
+            {b().reason}
+          </div>
+        )}
+      </Show>
+      <Show when={cardExpired(props.s, props.p)}>
+        <div class="muted wait-row-why">{t("앱이 기다리는 시간이 지났습니다 — 페인에서 답하세요")}</div>
+      </Show>
+      <Show when={cardAnswerable(props.s, props.p)}>
+        <div class="wait-row-acts">
+          <button class="btn" disabled={props.answering} onClick={() => props.onRespond(true)}>
+            {t("허용")}
+          </button>
+          <button class="btn danger" disabled={props.answering} onClick={() => props.onRespond(false)}>
+            {t("거부")}
+          </button>
+          <Show when={shareDir()}>
+            {(dir) => (
+              <button
+                class="btn ghost"
+                disabled={props.answering}
+                title={tf("{dir} 를 같이 써도 되는 폴더에 넣고 이번 호출을 허용합니다 — 다음부터 이 폴더는 묻지 않습니다", { dir: dir() })}
+                onClick={() => props.onShare(dir())}
+              >
+                {t("이 폴더 같이 쓰기")}
+              </button>
+            )}
+          </Show>
+        </div>
+        {/* 열릴 폴더를 누르기 전에 보인다 — 밖 경로보다 넓을 수 있다(그 경로가 든 저장소의 맨 위) (교차 검토 B-1) */}
+        <Show when={shareDir()}>
+          {(dir) => <div class="muted mono wait-row-why wait-row-share">{tf("같이 쓸 폴더: {dir}", { dir: dir() })}</div>}
+        </Show>
+      </Show>
+      {/* 이 실행 동안 허용 (구현 요청 B 6번 · 사용자 결정 2026-12-24 "이 실행 동안만") — 걸 규칙 글을 그대로 보인다.
+          [허용] · [거부] 줄과 따로 묶는다(경계 카드의 [이 폴더 같이 쓰기]가 그 옆에 붙는다) */}
+      <Show when={cardRunAllowable(props.s, props.p)}>
+        <div class="wait-row-run">
+          <div class="mono wait-run-rules" title={runRules().join("\n")}>
+            {runRules().join(" · ")}
+          </div>
+          <div class="muted wait-row-why">{t("이 실행 동안 — 재개·권한 재시작하면 다시 묻습니다")}</div>
+          <div class="wait-row-acts">
+            <button class="btn" disabled={props.answering} onClick={() => props.onRespond(true, true)}>
+              {t("이 실행 동안 허용")}
+            </button>
+          </div>
+        </div>
+      </Show>
+    </div>
+  );
+}
 
 export function Dashboard() {
   const sessions = () => {
@@ -137,22 +232,55 @@ export function Dashboard() {
   // 기다리는 에이전트 — 열린 모든 워크스페이스의 waiting과 dead, 기다린 순
   // [허용] · [거부] — 사람이 누를 때만. 실패(그사이 페인에서 답함 · 커맨드 없음)는 이유를 보이고 페인으로 데려간다
   const [answering, setAnswering] = createSignal<string | undefined>(undefined);
-  const respond = async (s: Session, seen: PendingTool, allow: boolean) => {
+  const respond = async (s: Session, seen: PendingTool, allow: boolean, forRun = false) => {
     setAnswering(s.id);
-    const r = await approvalRespond(s.id, seen, allow).finally(() => setAnswering(undefined));
-    if (r.ok) return;
-    // 이미 답했으면 목록에서 곧 빠진다(상태 이벤트) — 알리기만. 그 밖에는 페인으로 데려간다
-    if (r.reason === "NOT_WAITING") return notify(t("이미 페인에서 답했습니다 — 아무것도 넣지 않았습니다"));
+    const r = await approvalRespond(s.id, seen, allow, forRun).finally(() => setAnswering(undefined));
+    // 훅이 받았다 — 그래도 페인에서 같은 순간 먼저 답했으면 그 답이 이긴다(엔진 규칙). 눌렀다는 것만은 알린다 (훅 점검 1번)
+    if (r.ok)
+      return notify(
+        t(
+          forRun
+            ? "이 실행 동안 허용을 보냈습니다 — 페인에서 먼저 답했다면 그 답이 이깁니다"
+            : allow
+              ? "허용을 보냈습니다 — 페인에서 먼저 답했다면 그 답이 이깁니다"
+              : "거부를 보냈습니다 — 페인에서 먼저 답했다면 그 답이 이깁니다",
+        ),
+      );
+    notDelivered(s, r.reason);
+  };
+  // 답이 훅에 닿지 않았다 — 이미 답했으면 목록에서 곧 빠진다(상태 이벤트): 알리기만. 그 밖에는 페인으로 데려간다
+  const notDelivered = (s: Session, reason: ApprovalReason | undefined) => {
+    if (reason === "NOT_WAITING") return notify(t("이미 페인에서 답했습니다 — 아무것도 넣지 않았습니다"));
     notify(
       t(
-        r.reason === "OTHER_TOOL"
+        reason === "OTHER_TOOL"
           ? "지금은 다른 것을 기다립니다 — 페인에서 답하세요"
-          : r.reason === "ERROR"
-            ? "승인을 전하지 못했습니다 — 페인에서 답하세요"
-            : "이 세션은 앱에서 답할 수 없습니다 — 페인에서 답하세요",
+          : reason === "BAD_FOLDER"
+            ? "이 폴더는 같이 쓸 수 없습니다 — 아무것도 허용하지 않았습니다. 페인에서 답하세요"
+            : reason === "ERROR"
+              ? "승인을 전하지 못했습니다 — 페인에서 답하세요"
+              : "이 세션은 앱에서 답할 수 없습니다 — 페인에서 답하세요",
       ),
     );
     focusSession(s.workspaceId, s.id);
+  };
+  // [이 폴더 같이 쓰기] (경계 작업 10번) — 사람이 누를 때만. 이번 호출을 허용하고, 그 허용이 훅에 닿았을 때만 폴더를
+  // 같이 써도 되는 폴더에 넣는다(다음 명령부터 묻지 않는다 — 가드가 명령마다 설정 파일을 읽는다). 그사이 페인에서
+  // 거부했으면 아무 폴더도 열리지 않는다. 폴더는 Rust가 다시 본다 — 카드가 내민 것이고, 루트 · 홈 · 이 저장소를 품은
+  // 곳 · 보호 목록 · 시스템 폴더가 아니어야 한다 (교차 검토 B-1 · B-2)
+  const share = async (s: Session, seen: PendingTool, dir: string) => {
+    // 설정을 못 읽었으면 넣어도 파일에 남지 않는다 — 허용도 보내지 않고 페인으로 (교차 검토 B-2)
+    if (!settingsSaveable()) {
+      notify(t("설정을 읽지 못해 폴더를 넣을 수 없습니다 — 아무것도 허용하지 않았습니다. 페인에서 답하세요"));
+      return focusSession(s.workspaceId, s.id);
+    }
+    setAnswering(s.id);
+    const r = await approvalRespond(s.id, seen, true, false, dir).finally(() => setAnswering(undefined));
+    if (!r.ok) return notDelivered(s, r.reason);
+    if (!r.shared) return notify(t("허용을 보냈습니다 — 페인에서 먼저 답했다면 그 답이 이깁니다"));
+    const cur = settings().boundaryAllow;
+    if (!cur.includes(r.shared)) updateSettings({ boundaryAllow: [...cur, r.shared] });
+    notify(tf("허용했고, 같이 써도 되는 폴더에 넣었습니다: {dir} — 설정 › 보안에서 뺄 수 있습니다", { dir: r.shared }));
   };
   // 승인함 (0.6 §13-4) — waiting은 모든 워크스페이스에서(닫아 둔 팀도 기다린다), dead는 열린 것만. 기다린 순
   const waitingAll = () => sessions().filter((s) => s.status === "waiting");
@@ -566,35 +694,24 @@ export function Dashboard() {
                   </div>
                   <div class="muted wait-row-why">
                     {w.status === "waiting"
-                      ? [statusText("waiting"), w.pendingTool ? t(pendingKindText(w.pendingTool)) : w.waitingFor ? t(w.waitingFor) : ""].filter(Boolean).join(" · ")
+                      ? [statusText("waiting"), waitWhy(w)].filter(Boolean).join(" · ")
                       : `${t("종료됨")} · exit ${w.exitCode ?? "?"}${w.resumable ? ` · ${t("재개 가능")}` : ""}`}
                   </div>
-                  {/* 기다리는 도구와 원문 — 무엇을 허용하는지 보고 누른다 */}
-                  <Show when={w.status === "waiting" && w.pendingTool}>
-                    {(p) => (
-                      <div class="mono wait-row-tool" title={p().input}>
-                        {p().tool}: {p().input}
-                      </div>
-                    )}
-                  </Show>
                 </button>
                 <Show when={w.status === "waiting"}>
+                  {/* 기다리는 도구와 원문 — 무엇을 허용하는지 보고 누른다. 훅이 기다리는 호출마다 한 장 (훅 점검 1번) */}
+                  <For each={cardsOf(w)}>
+                    {(p) => (
+                      <ApprovalCard
+                        s={w}
+                        p={p}
+                        answering={answering() === w.id}
+                        onRespond={(allow, forRun) => void respond(w, p, allow, forRun)}
+                        onShare={(dir) => void share(w, p, dir)}
+                      />
+                    )}
+                  </For>
                   <div class="wait-row-acts">
-                    <Show when={approvalExpired(w)}>
-                      <span class="muted wait-row-why">{t("앱이 기다리는 시간이 지났습니다 — 페인에서 답하세요")}</span>
-                    </Show>
-                    <Show when={canRespondInline(w) && w.pendingTool}>
-                      {(p) => (
-                        <>
-                          <button class="btn" disabled={answering() === w.id} onClick={() => void respond(w, p(), true)}>
-                            {t("허용")}
-                          </button>
-                          <button class="btn danger" disabled={answering() === w.id} onClick={() => void respond(w, p(), false)}>
-                            {t("거부")}
-                          </button>
-                        </>
-                      )}
-                    </Show>
                     <button class="btn ghost" onClick={() => focusSession(w.workspaceId, w.id)}>
                       {t("페인으로 가기")}
                     </button>

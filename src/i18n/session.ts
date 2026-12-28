@@ -181,4 +181,7 @@ export const dict: Record<string, string> = {
   "입력이 셸에 전달되지 않았습니다 — {err}": "Input did not reach the shell — {err}",
   "입력 대기열이 가득 찼습니다 — 셸이 입력을 읽지 않고 있습니다": "Input queue is full — the shell is not reading input",
   "세션 입력이 닫혔습니다": "Session input is closed",
+  // 폴더 신뢰 창 예고 (구현 요청 B 2번) — Claude의 신뢰 창은 기본값이 'No, exit'라 Enter만 누르면 끝난다
+  "{name} · 처음 여는 폴더 — 페인에서 Yes를 고르세요(기본값이 No, exit)":
+    "{name} · First time in this folder — choose Yes in the pane (the default is No, exit)",
 };

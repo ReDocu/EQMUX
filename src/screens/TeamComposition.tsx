@@ -50,8 +50,8 @@ export function TeamComposition(props: { wsId: string }) {
   const permTip = (s: Session) => {
     const p = permsOf(s);
     if (!s.personaId || !p) return undefined;
-    const f = translatePermissions(p);
-    return `permission-mode ${f.permissionMode}${f.disallowedTools.length ? ` · disallowed ${f.disallowedTools.join(" ")}` : ""}`;
+    const f = translatePermissions(p, job(s.jobId)?.allowCommands);
+    return `permission-mode ${f.permissionMode}${f.disallowedTools.length ? ` · disallowed ${f.disallowedTools.join(" ")}` : ""}${f.allowedTools.length ? ` · allowed ${f.allowedTools.join(" ")}` : ""}`;
   };
   const engineOf = (s: Session) => (s.personaId ? AGENT_CLI_LABEL[cliOf(s)] : s.shell);
 

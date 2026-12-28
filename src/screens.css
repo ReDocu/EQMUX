@@ -5794,6 +5794,13 @@ button.eq-chip-tx,
   margin-top: 3px;
   font-size: 11px;
 }
+/* 저장소 경계 사유 (경계 작업 6번) — 두 줄까지, 전문은 마우스를 올리면 */
+.wait-row-boundary {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .dash-feed-t {
   margin: 14px 0 6px;
   font-size: 11px;
@@ -7095,17 +7102,35 @@ label.inbox-pop-row {
   text-align: left;
   cursor: pointer;
 }
+/* 승인 카드의 원문 — 사람이 보고 누르도록 줄을 바꿔 다 보인다(요약 상한 400자 ≈ 9줄) (교차 검토 B-3) */
 .wait-row-tool {
   margin-top: 4px;
   font-size: 11px;
-  white-space: nowrap;
+  text-align: left;
+  white-space: pre-wrap;
+  word-break: break-all;
+  line-height: 1.4;
+  max-height: 14em; /* 10줄 — 버튼이라 줄 자르기(-webkit-line-clamp) 대신 높이로 */
   overflow: hidden;
-  text-overflow: ellipsis;
+}
+.wait-row-share {
+  word-break: break-all;
 }
 .wait-row-acts {
   display: flex;
   gap: 6px;
   margin-top: 6px;
+}
+/* 구현 요청 B 6번: [이 실행 동안 허용] — 걸 규칙 글 · 안내 · 버튼을 [허용] · [거부] 줄 아래에 따로 묶는다.
+   규칙 글은 사람이 다 보고 눌러야 하니 자르지 않고 줄을 바꾼다 */
+.wait-row-run {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--eq-line);
+}
+.wait-run-rules {
+  font-size: 11px;
+  overflow-wrap: anywhere;
 }
 
 /* 0.6 W7: 자리 비운 사이 요약 (§13-5) — 대시보드 맨 위, 접을 수 있다 */
@@ -7388,11 +7413,13 @@ label.inbox-pop-row {
 
 /* 0.6 W7: 알림 센터 — 엔진 CLI 버전이 낮다 (W2 notify-item kind cli-version) · 훅이 오지 않는다 (kind hooks) */
 .bell-dot.cli-version,
-.bell-dot.hooks {
+.bell-dot.hooks,
+.bell-dot.notice {
   background: var(--eq-purple);
 }
 .bell-title.cli-version,
-.bell-title.hooks {
+.bell-title.hooks,
+.bell-title.notice {
   color: var(--eq-purple);
 }
 

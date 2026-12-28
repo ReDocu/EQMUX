@@ -25,6 +25,11 @@ pub struct JobInfo {
     /// 직함별 담당 경로 (0.6 · W5 owns.rs) — frontmatter `owns: src/git/** docs/**`(공백으로 가른 glob). 빈 값 = 키 없음
     #[serde(default)]
     pub owns: String,
+    /// 묻지 않고 돌릴 명령 (구현 요청 B 5번 · 사용자 결정 2026-12-24) — frontmatter `allow_commands: npm test, cargo test`
+    /// (쉼표로 가른다). 빈 목록 = 키 없음 = 지금처럼 매번 묻는다. 그 직무 세션에만 `--allowedTools "Bash(<명령> *)"`로
+    /// 실리고, 검사는 프런트(allowCommandIssue)와 기동 때(launch::allowed_command_rules) 두 번 한다
+    #[serde(default)]
+    pub allow_commands: Vec<String>,
     /// 읽은 시점의 파일 mtime (P-7) — 저장 시 외부 변경 충돌 감지에 쓴다 (fsx와 같은 규칙)
     #[serde(default)]
     pub mtime_ms: i64,
@@ -203,8 +208,21 @@ fn parse_job(path: &Path) -> Option<JobInfo> {
         forbidden,
         model: fm_value(&fm, "model").unwrap_or_default(),
         owns: fm_value(&fm, "owns").unwrap_or_default(),
+        allow_commands: parse_allow_commands(fm_value(&fm, "allow_commands").as_deref()),
         mtime_ms: file_mtime_ms(path),
     })
+}
+
+/// `allow_commands:` 값 → 명령 목록 — 쉼표로 가르고 명령 안의 겹친 공백은 하나로, 빈 것 · 중복은 뺀다
+fn parse_allow_commands(v: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in v.unwrap_or_default().split(',') {
+        let c = c.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !c.is_empty() && !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// 페르소나 본문 섹션 파싱 — "## 판단 성향"·"## 말투"·"## 성격".
@@ -487,9 +505,17 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
 
 fn render_job(j: &JobInfo) -> String {
     format!(
-        "---\nid: {}\nname: {}\n{}{}default_permissions:\n  write: {}\n  commit: {}\n  push: {}\n---\n\n## 책임\n{}\n\n## 금지\n{}\n",
-        j.id, j.name, model_line(&j.model), owns_line(&j.owns), j.permissions.write, j.permissions.commit, j.permissions.push, j.responsibility, j.forbidden
+        "---\nid: {}\nname: {}\n{}{}{}default_permissions:\n  write: {}\n  commit: {}\n  push: {}\n---\n\n## 책임\n{}\n\n## 금지\n{}\n",
+        j.id, j.name, model_line(&j.model), owns_line(&j.owns), allow_line(&j.allow_commands), j.permissions.write, j.permissions.commit, j.permissions.push, j.responsibility, j.forbidden
     )
+}
+
+/// `allow_commands: a, b` 줄 — 쉼표 · 줄바꿈이 든 명령은 한 줄 목록을 깨뜨리므로 싣지 않는다(프런트 검사가 먼저 막는다).
+/// 빈 목록이면 키를 쓰지 않는다
+fn allow_line(cmds: &[String]) -> String {
+    let kept: Vec<String> = cmds.iter().filter(|c| !c.contains([',', '\n', '\r'])).cloned().collect();
+    let v = parse_allow_commands(Some(&kept.join(",")));
+    if v.is_empty() { String::new() } else { format!("allow_commands: {}\n", v.join(", ")) }
 }
 
 /// `model: <값>` 줄 — 공백은 걷는다(CLI 인자 한 개). 빈 값이면 키를 쓰지 않는다
@@ -752,6 +778,7 @@ fn fixed_jobs() -> [JobInfo; 8] {
         forbidden: f.into(),
         model: String::new(),
         owns: String::new(),
+        allow_commands: Vec::new(), // 기본은 비어 있다 — 지금처럼 매번 묻는다 (사용자 결정 2026-12-24)
         mtime_ms: 0,
     };
     [
@@ -922,6 +949,7 @@ mod tests {
             forbidden: "독단 push".into(),
             model: "opus".into(),
             owns: String::new(),
+            allow_commands: Vec::new(),
             mtime_ms: 0,
         };
         save_job(&root, &lead2, None).unwrap();
@@ -1056,6 +1084,18 @@ mod tests {
         let dev = lib.jobs.into_iter().find(|j| j.id == "dev").unwrap();
         save_job(&root, &JobInfo { owns: " src/git/**   docs/** ".into(), ..dev }, None).unwrap();
         assert_eq!(list(&root, None).jobs.iter().find(|j| j.id == "dev").unwrap().owns, "src/git/** docs/**");
+        // 묻지 않고 돌릴 명령 (구현 요청 B 5번) — 기본은 키 없음, 저장하면 쉼표 한 줄, 다시 읽으면 그대로
+        let dev = list(&root, None).jobs.into_iter().find(|j| j.id == "dev").unwrap();
+        assert!(dev.allow_commands.is_empty());
+        assert!(!fs::read_to_string(root.join("jobs").join("dev.md")).unwrap().contains("allow_commands:"));
+        let cmds = vec![" npm   test ".to_string(), "cargo test".into(), "npm test".into(), "bad, comma".into(), String::new()];
+        save_job(&root, &JobInfo { allow_commands: cmds, ..dev }, None).unwrap();
+        let text = fs::read_to_string(root.join("jobs").join("dev.md")).unwrap();
+        assert!(text.contains("\nallow_commands: npm test, cargo test\ndefault_permissions:"), "{text}");
+        let dev = list(&root, None).jobs.into_iter().find(|j| j.id == "dev").unwrap();
+        assert_eq!(dev.allow_commands, vec!["npm test", "cargo test"]);
+        save_job(&root, &JobInfo { allow_commands: Vec::new(), ..dev }, None).unwrap();
+        assert!(!fs::read_to_string(root.join("jobs").join("dev.md")).unwrap().contains("allow_commands:"), "비우면 키를 지운다");
         fs::remove_dir_all(&root).ok();
     }
 

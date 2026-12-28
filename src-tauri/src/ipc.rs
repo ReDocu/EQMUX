@@ -33,8 +33,9 @@ fn read_request(r: impl std::io::Read) -> Result<Option<String>, &'static str> {
 
 /// 연결 하나의 응답 줄. 상한을 넘은 연결(busy)은 줄을 읽은 뒤 처리하지 않고 BUSY로 답한다 (B124) —
 /// 예전에는 응답 없이 닫아 CLI가 원인 모를 '전송 실패'를 찍었다. BUSY는 처리하지 않았다는 뜻이라
-/// CLI가 다시 보내도 중복이 생기지 않는다. None이면 답하지 않는다
-fn respond(app: &AppHandle, r: impl std::io::Read, busy: bool) -> Option<String> {
+/// CLI가 다시 보내도 중복이 생기지 않는다. None이면 답하지 않는다.
+/// gone: 보낸 쪽이 연결을 끊었는가 — 오래 기다리는 요청(권한 요청 훅)이 끊긴 연결을 붙들지 않게 들여다본다
+fn respond(app: &AppHandle, r: impl std::io::Read, busy: bool, gone: &dyn Fn() -> bool) -> Option<String> {
     let line = match read_request(r) {
         Ok(None) => return None,
         Ok(Some(l)) => l,
@@ -43,7 +44,7 @@ fn respond(app: &AppHandle, r: impl std::io::Read, busy: bool) -> Option<String>
     if busy {
         return Some(json!({"ok": false, "error": "BUSY"}).to_string());
     }
-    Some(match handle(app, line.trim()) {
+    Some(match handle(app, line.trim(), gone) {
         Ok(v) => v.to_string(),
         Err(e) => json!({"ok": false, "error": e}).to_string(),
     })
@@ -231,8 +232,30 @@ fn handle_conn(app: &AppHandle, stream: std::os::unix::net::UnixStream, busy: bo
     // 파이프 쪽과 달리 읽기 시한을 걸 수 있다 — 한 줄도 안 보내는 클라이언트가 스레드를 쥐지 않게.
     // 요청은 한 줄이라 3초면 넉넉하다 (B124 — 10초는 말없는 연결이 버스를 너무 오래 막았다)
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
-    if let Some(resp) = respond(app, &stream, busy) {
+    if let Some(resp) = respond(app, &stream, busy, &|| peer_gone(&stream)) {
         let _ = writeln!(&stream, "{resp}");
+    }
+}
+
+/// 보낸 쪽이 연결을 닫았는가 (훅 점검 1번) — 요청 한 줄을 읽은 뒤라 클라이언트는 응답만 기다리며 더 쓰지 않는다.
+/// 기다리는 동안 읽을 것이 없으면(WouldBlock) 살아 있고, 0바이트(EOF)나 끊김 오류면 그 프로세스가 끝났다 —
+/// 페인에서 Esc로 거부하면 Claude Code가 권한 요청 훅을 죽인다(2.1.355 · 357 실측). 차단 모드는 바로 되돌린다
+#[cfg(not(windows))]
+fn peer_gone(s: &std::os::unix::net::UnixStream) -> bool {
+    use std::io::Read;
+    if s.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut b = [0u8; 1];
+    let r = (&*s).read(&mut b);
+    let _ = s.set_nonblocking(false);
+    match r {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted | std::io::ErrorKind::TimedOut
+        ),
     }
 }
 
@@ -298,7 +321,9 @@ fn handle_conn(app: &AppHandle, file: std::fs::File, busy: bool) {
     use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
 
     // 요청 한 줄 상한 1MB — 개행을 안 보내는 클라이언트가 연결마다 끝없이 버퍼를 키우지 않게 (read_request)
-    let Some(resp) = respond(app, &file, busy) else { return };
+    // 끊김은 보지 않는다 — 동기 파이프에서 읽기를 걸면 응답 쓰기와 엉킨다. 끊긴 훅 대기는 570초 시한 · 턴 경계 ·
+    // 레지스트리의 대기 해제가 거둔다 (ponytail: PeekNamedPipe로 볼 수 있다 — Windows 실측 뒤)
+    let Some(resp) = respond(app, &file, busy, &|| false) else { return };
     let _ = writeln!(&file, "{resp}");
     // Disconnect가 미수신 데이터를 버리므로 클라이언트가 읽을 때까지 flush로 기다린다
     unsafe {
@@ -323,7 +348,7 @@ fn verify_session(app: &AppHandle, session: &str, req: &serde_json::Value) -> Re
 
 /// 요청 디스패치 — 발신자 신원은 EQMUX_SESSION(세션 id) + EQMUX_TOKEN(논스) 쌍이고,
 /// 워크스페이스·cwd는 앱의 추적 맵(AgentRt)에서 푼다.
-fn handle(app: &AppHandle, line: &str) -> Result<serde_json::Value, String> {
+fn handle(app: &AppHandle, line: &str, gone: &dyn Fn() -> bool) -> Result<serde_json::Value, String> {
     let req: serde_json::Value = serde_json::from_str(line).map_err(|_| "BAD_JSON".to_string())?;
     let cmd = req["cmd"].as_str().ok_or("BAD_CMD")?;
     // 결과 문구의 언어 — 앱 표시 언어를 따른다 (U59). 오류 코드는 CLI가 같은 설정으로 번역한다
@@ -523,11 +548,13 @@ fn handle(app: &AppHandle, line: &str) -> Result<serde_json::Value, String> {
             let session = req["session"].as_str().ok_or("NO_SESSION")?;
             verify_session(app, session, &req)?;
             let event = req["event"].as_str().ok_or("BAD_EVENT")?;
-            crate::agent::apply_hook(app, session, event, &req["payload"]);
+            let mine = crate::agent::apply_hook(app, session, event, &req["payload"]);
             // 승인함 (§13-4 · W2) — 권한 요청 훅은 앱의 [허용]·[거부]를 기다렸다가 결정을 돌려받는다.
-            // 이 연결 스레드가 최대 570초 머문다. 결정이 없으면 output 없이 끝나 페인의 승인 창이 그대로다
-            if event == "PermissionRequest" {
-                if let Some(out) = crate::agent::wait_approval(app, session, &req["payload"]) {
+            // 이 연결 스레드가 최대 570초 머문다. 결정이 없으면 output 없이 끝나 페인의 승인 창이 그대로다.
+            // 훅이 죽으면(페인에서 Esc로 거부) 그 연결이 끊기고, 대기는 그때 바로 풀린다 (훅 점검 1번)
+            // 같은 env를 물려받은 다른 Claude의 요청(mine=false)에는 칸을 만들지 않는다 — 남의 명령에 [허용]이 붙는다 (훅 점검 8번)
+            if mine && event == "PermissionRequest" {
+                if let Some(out) = crate::agent::wait_approval(app, session, &req["payload"], gone) {
                     return Ok(json!({"ok": true, "output": out}));
                 }
             }
@@ -1097,6 +1124,25 @@ fn resolve_recipient(ws: &str, ws_path: &str, raw: &str) -> Result<String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 훅 점검 1번 — 기다리는 훅이 죽으면(페인에서 Esc 거부) 연결이 끊긴 것을 안다. 살아서 응답을 기다리는
+    /// 연결은 끊김으로 보지 않고, 들여다본 뒤에도 응답은 그대로 쓸 수 있다
+    #[cfg(not(windows))]
+    #[test]
+    fn a_dropped_hook_connection_is_seen_as_gone() {
+        use std::io::{BufRead, BufReader, Write};
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        (&client).write_all(b"{\"cmd\":\"hook\"}\n").unwrap();
+        assert_eq!(read_request(&server).unwrap().as_deref(), Some("{\"cmd\":\"hook\"}\n"));
+        assert!(!peer_gone(&server), "응답을 기다리는 연결");
+        assert!(!peer_gone(&server), "두 번 봐도 그대로");
+        writeln!(&server, "{{\"ok\":true}}").unwrap();
+        let mut resp = String::new();
+        BufReader::new(&client).read_line(&mut resp).unwrap();
+        assert_eq!(resp.trim(), "{\"ok\":true}", "들여다본 뒤에도 차단 모드로 답한다");
+        drop(client);
+        assert!(peer_gone(&server), "보낸 쪽이 끝났다");
+    }
 
     fn mission(id: &str, status: &str, deps: &[&str], assigned: &[&str]) -> crate::missions::MissionInfo {
         crate::missions::MissionInfo {

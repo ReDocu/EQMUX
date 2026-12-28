@@ -377,7 +377,27 @@ export const dict: Record<string, string> = {
   "열린 워크스페이스의 종료된 세션": "Ended sessions in open workspaces",
   "앱이 기다리는 시간이 지났습니다 — 페인에서 답하세요": "The app stopped waiting for this one. Answer in the pane",
   "승인을 전하지 못했습니다 — 페인에서 답하세요": "Couldn't deliver the answer. Answer in the pane",
+  // 훅 점검 1번: 카드마다 한 장 · 받았음 알림
+  "도구 승인 {n}건": "{n} tool approvals",
+  "허용을 보냈습니다 — 페인에서 먼저 답했다면 그 답이 이깁니다": "Allow sent. If you already answered in the pane, that answer stands",
+  "거부를 보냈습니다 — 페인에서 먼저 답했다면 그 답이 이깁니다": "Deny sent. If you already answered in the pane, that answer stands",
+  // 구현 요청 B 6번: 승인함 [이 실행 동안 허용] (사용자 결정 2026-12-24 "이 실행 동안만")
+  "이 실행 동안 허용": "Allow for this run",
+  "이 실행 동안 — 재개·권한 재시작하면 다시 묻습니다": "For this run only. It asks again after a resume or a permission restart",
+  "이 실행 동안 허용을 보냈습니다 — 페인에서 먼저 답했다면 그 답이 이깁니다":
+    "Allow for this run sent. If you already answered in the pane, that answer stands",
   "도구 승인은 승인함에서 · 질문 · 계획은 페인에서": "Tool approvals in the approvals list · questions and plans in the pane",
+  // 경계 작업 10번: 승인함 카드의 [이 폴더 같이 쓰기]
+  "이 폴더 같이 쓰기": "Share this folder",
+  "{dir} 를 같이 써도 되는 폴더에 넣고 이번 호출을 허용합니다 — 다음부터 이 폴더는 묻지 않습니다":
+    "Adds {dir} to the allowed folders and allows this call. Agents won't ask about this folder again",
+  "허용했고, 같이 써도 되는 폴더에 넣었습니다: {dir} — 설정 › 보안에서 뺄 수 있습니다":
+    "Allowed, and added to the allowed folders: {dir}. You can remove it in Settings › Security",
+  "이 폴더는 같이 쓸 수 없습니다 — 아무것도 허용하지 않았습니다. 페인에서 답하세요":
+    "This folder can't be shared. Nothing was allowed. Answer in the pane",
+  "같이 쓸 폴더: {dir}": "Folder to share: {dir}",
+  "설정을 읽지 못해 폴더를 넣을 수 없습니다 — 아무것도 허용하지 않았습니다. 페인에서 답하세요":
+    "Settings couldn't be read, so the folder can't be added. Nothing was allowed. Answer in the pane",
   // 0.6 QA eqmux-17: 빠진 원문 (B195) · 진단 복사 실패 (B197)
   "열린 창을 먼저 닫으세요": "Close the open window first",
   "진단 정보를 클립보드에 넣지 못했습니다 — 다시 눌러 주세요": "Couldn't put the diagnostic info on the clipboard. Try again",

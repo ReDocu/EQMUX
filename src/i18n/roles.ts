@@ -315,4 +315,24 @@ export const dict: Record<string, string> = {
   지우기: "Remove",
   "PNG 파일이 아닙니다": "Not a PNG file",
   "초상이 4MB를 넘습니다": "The portrait is larger than 4 MB",
+
+  // ── RoleLibrary — 묻지 않고 돌릴 명령 (구현 요청 B 5번 · 사용자 결정 2026-12-24) ──
+  "묻지 않고 돌릴 명령 — 이 직무 세션에서 승인 없이 실행합니다. 다음 기동부터 적용":
+    "Commands that run without asking — sessions of this job run them without approval. Applies from the next launch",
+  "쉼표로 나눠 적습니다. 적은 명령 뒤에 붙는 인자까지 묻지 않습니다. 비우면 지금처럼 매번 묻습니다. commit · push 금지가 늘 이깁니다":
+    "Separate with commas. Arguments after a listed command are covered too. Leave empty to keep asking every time. Commit and push bans always win",
+  "쓰기 금지 직무에서도 이 명령은 묻지 않고 돕니다 — 명령이 파일을 쓸 수 있습니다":
+    "These commands run without asking even in a job without write permission — the command itself can write files",
+  "{cmd} — {why}": "{cmd} — {why}",
+  "빈 명령입니다": "Empty command",
+  "와일드카드(*)는 넣지 않습니다 — 명령 앞부분만 적으면 뒤에 붙는 인자까지 덮입니다":
+    "No wildcards (*) — write only the start of the command; arguments after it are covered",
+  "셸 기호 · 따옴표는 넣을 수 없습니다 — 영문 · 숫자와 . _ - + / : @ = 만 씁니다":
+    "No shell symbols or quotes — use only letters, digits and . _ - + / : @ =",
+  "셸 · 실행기로 시작하는 명령은 넣을 수 없습니다 — 그 뒤에 아무 명령이나 올 수 있습니다":
+    "Commands that start with a shell or launcher are not allowed — any command could follow",
+  "지우기 · 옮기기 · 내려받기 명령은 넣을 수 없습니다 — 뒤에 붙는 인자로 아무 경로나 건드립니다":
+    "Delete, move and download commands are not allowed — the arguments after them could touch any path",
+  "하위 명령까지 적습니다 (예: npm test) — 도구 전체를 열면 아무 명령이나 돌 수 있습니다":
+    "Include the subcommand (e.g. npm test) — opening the whole tool would let any command run",
 };

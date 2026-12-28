@@ -77,7 +77,8 @@ export function SessionDetailPanel(props: { session: Session; onClose?: () => vo
   const flags = () => {
     if (s().spawnFlags) return s().spawnFlags!;
     const p = effPerms();
-    return p ? agentFlagsToString(cliOf(s()), translatePermissions(p), s().agentSessionId) : "—";
+    // 예상 — 직무의 묻지 않고 돌릴 명령까지 (구현 요청 B 5번). --add-dir · 슬롯 읽기 규칙은 기동 때 정해져 실제 쪽에만 보인다
+    return p ? agentFlagsToString(cliOf(s()), translatePermissions(p, job()?.allowCommands), s().agentSessionId) : "—";
   };
 
   // ── 슬롯 권한 오버라이드 편집 (FR-E-34, M31) — 적용은 재시작(E11′), 파일에도 반영 ──

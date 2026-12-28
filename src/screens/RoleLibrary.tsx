@@ -28,7 +28,7 @@ import { fileChangeTick } from "../backend/watch";
 import { guardOverlay, setOverlay, tick } from "../state";
 import { ConfirmDialog, FieldHint, KV, notify } from "../components/ui";
 import { JOB_META, jobMeta, TITLE_SUGGEST } from "../jobs";
-import { cleanTitle, personaLevel, personaProfile, personaTagline, TITLE_MAX } from "../types";
+import { ALLOW_ISSUE_TEXT, allowCommandIssue, cleanTitle, parseAllowCommands, personaLevel, personaProfile, personaTagline, TITLE_MAX } from "../types";
 import type { Job, Persona, PersonaLevel, Workspace } from "../types";
 import { Icon } from "../components/icons";
 import { PersonaAvatar } from "../components/PersonaAvatar";
@@ -328,12 +328,26 @@ export function RoleLibrary() {
     forbidden: "",
     model: "",
     owns: "",
+    allow: "", // 묻지 않고 돌릴 명령 (구현 요청 B 5번) — 쉼표 · 줄바꿈으로 가른 글
   });
 
   const [jobMtime, setJobMtime] = createSignal<number | undefined>(undefined); // B41 — 편집 시작 시점 고정
   const [jobBase, setJobBase] = createSignal("");
   const jobDirty = () => !!selJob() && !selJobIsWs() && JSON.stringify(jDraft()) !== jobBase();
   const jobNameErr = () => (selJob() ? libNameError(jDraft().name, selJob()!.id, jobs()) : undefined);
+  // 묻지 않고 돌릴 명령의 문제 (구현 요청 B 5번 · 사용자 결정 2026-12-24) — 하나라도 있으면 저장하지 않는다
+  // (몰래 걸러 저장하면 적은 것과 실린 것이 달라진다)
+  const allowIssues = () =>
+    parseAllowCommands(jDraft().allow).flatMap((c) => {
+      const why = allowCommandIssue(c);
+      return why ? [{ cmd: c, why }] : [];
+    });
+  const ALLOW_PRESETS = ["npm test", "pnpm test", "cargo test", "go test", "pytest"];
+  const toggleAllowPreset = (c: string) => {
+    const cur = parseAllowCommands(jDraft().allow);
+    const next = cur.includes(c) ? cur.filter((x) => x !== c) : [...cur, c];
+    setJDraft({ ...jDraft(), allow: next.join(", ") });
+  };
   const selectJob = (j: SJob) => {
     setSelId(undefined);
     setSelJobId(j.id);
@@ -347,6 +361,7 @@ export function RoleLibrary() {
       forbidden: j.forbidden,
       model: j.model ?? "",
       owns: j.owns ?? "",
+      allow: (j.allowCommands ?? []).join(", "),
     });
     setJobBase(JSON.stringify(jDraft()));
     setJobSaved(false);
@@ -356,7 +371,7 @@ export function RoleLibrary() {
   const [jobSaveErr, setJobSaveErr] = createSignal<string | undefined>(undefined);
   const saveJob = async () => {
     const j = selJob();
-    if (!j || selJobIsWs() || jobNameErr()) return;
+    if (!j || selJobIsWs() || jobNameErr() || allowIssues().length) return;
     const d = jDraft();
     const err = await saveJobFile({
       id: j.id,
@@ -366,6 +381,7 @@ export function RoleLibrary() {
       forbidden: d.forbidden,
       model: d.model.trim(),
       owns: d.owns.trim(),
+      allowCommands: parseAllowCommands(d.allow),
       mtimeMs: jobMtime(), // 편집 시작 시점의 파일 상태 (P-7 · B41)
     });
     setJobSaveErr(err ?? undefined);
@@ -551,6 +567,38 @@ export function RoleLibrary() {
                     </For>
                   </div>
                 </div>
+                {/* 묻지 않고 돌릴 명령 (구현 요청 B 5번 · 사용자 결정 2026-12-24) — 옵트인, 기본은 빈 칸 = 지금처럼 매번 묻는다 */}
+                <div class="rl-field">
+                  <label class="rl-label">{t("묻지 않고 돌릴 명령 — 이 직무 세션에서 승인 없이 실행합니다. 다음 기동부터 적용")}</label>
+                  <div class="title-chips">
+                    <For each={ALLOW_PRESETS}>
+                      {(c) => (
+                        <button
+                          class="eq-chip info title-chip mono"
+                          classList={{ on: parseAllowCommands(jDraft().allow).includes(c) }}
+                          onClick={() => toggleAllowPreset(c)}
+                        >
+                          {c}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                  <input
+                    class="mono"
+                    placeholder="npm test, cargo test"
+                    value={jDraft().allow}
+                    onInput={(e) => setJDraft({ ...jDraft(), allow: e.currentTarget.value })}
+                  />
+                  <span class="rl-hint muted">
+                    {t("쉼표로 나눠 적습니다. 적은 명령 뒤에 붙는 인자까지 묻지 않습니다. 비우면 지금처럼 매번 묻습니다. commit · push 금지가 늘 이깁니다")}
+                  </span>
+                  <For each={allowIssues()}>
+                    {(x) => <span class="rl-hint st-waiting mono">{tf("{cmd} — {why}", { cmd: x.cmd, why: t(ALLOW_ISSUE_TEXT[x.why]) })}</span>}
+                  </For>
+                  <Show when={!jDraft().write && parseAllowCommands(jDraft().allow).length > 0 && !allowIssues().length}>
+                    <span class="rl-hint st-waiting">{t("쓰기 금지 직무에서도 이 명령은 묻지 않고 돕니다 — 명령이 파일을 쓸 수 있습니다")}</span>
+                  </Show>
+                </div>
                 <div class="rl-field">
                   <label class="rl-label">{t("책임")}</label>
                   <textarea
@@ -592,7 +640,7 @@ export function RoleLibrary() {
                   </div>
                 </Show>
                 <div class="rl-actions">
-                  <button class="btn primary" disabled={selJobIsWs() || !!jobNameErr()} onClick={() => void saveJob()}>
+                  <button class="btn primary" disabled={selJobIsWs() || !!jobNameErr() || allowIssues().length > 0} onClick={() => void saveJob()}>
                     {t(jobSaved() && !jobDirty() ? "저장됨 ✓" : "저장")}
                   </button>
                 </div>

@@ -195,6 +195,9 @@ const ready: Promise<void> = isTauri()
     )
   : Promise.resolve();
 
+/** 지금 바꾼 설정이 파일에 남는가 — 로드가 실패했으면 updateSettings는 화면에만 그린다 */
+export const settingsSaveable = (): boolean => loadOk;
+
 /** 부트스트랩 로드 — restoreTeams(maxSlots)·restoreLayout(startView)보다 먼저 await된다 */
 export const loadSettings = (): Promise<void> => ready;
 

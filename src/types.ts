@@ -35,6 +35,15 @@ export interface Permissions {
 export interface RuntimeFlags {
   permissionMode: "manual" | "acceptEdits";
   disallowedTools: string[];
+  /** 묻지 않고 돌릴 명령 `Bash(<명령> *)` (구현 요청 B 5번 · 사용자 결정 2026-12-24) — 직무 옵트인, 기본은 빈 목록 */
+  allowedTools: string[];
+}
+
+/** 기동 때 Rust가 스스로 더한 Claude 인자 (구현 요청 B) — 스폰 결과가 싣는다. allowedTools는 실제로 실린 최종 목록
+ *  (직무의 명령 중 관문을 지난 것 + 슬롯의 저장소 읽기 규칙), addDirs는 저장소 밖 같은 저장소의 작업 트리 */
+export interface LaunchExtra {
+  addDirs: string[];
+  allowedTools: string[];
 }
 
 export interface Job {
@@ -45,6 +54,7 @@ export interface Job {
   forbidden: string;
   model?: string; // 직무별 모델 (0.6 §3 · W4) — frontmatter model:, 빈 값 = 엔진 기본
   owns?: string; // 직함별 담당 경로 (0.6 · W4 · W5) — frontmatter owns: glob 공백 구분, 빈 값 = 키 없음
+  allowCommands?: string[]; // 묻지 않고 돌릴 명령 (구현 요청 B 5번 · 사용자 결정 2026-12-24) — frontmatter allow_commands:, 빈 값 = 키 없음
   mtimeMs?: number; // 읽은 시점의 파일 mtime (P-7) — 저장 시 외부 변경 충돌 감지
 }
 
@@ -120,7 +130,8 @@ export interface Session {
   cwd: string;
   status: AgentStatus;
   waitingFor?: string; // status=waiting 일 때만 (FR-D-14)
-  pendingTool?: PendingTool; // 기다리는 도구와 원문 (0.6 §13-4 · C2) — waiting일 때만
+  pendingTool?: PendingTool; // 기다리는 도구와 원문 (0.6 §13-4 · C2) — waiting일 때만. pendingTools의 첫 장
+  pendingTools?: PendingTool[]; // 승인 카드 전부 (훅 점검 1번) — 훅이 기다리는 호출마다 한 장
   stalled?: boolean; // busy인데 오래 훅·출력이 없다 (0.6 A5 · C2)
   contextPct?: number; // 컨텍스트 사용률 0–100 (0.6 토큰 #5) — 첫 응답 전에는 없다
   rateLimit?: RateLimit; // 요금제 한도 (0.6 F1) — API 키 사용자는 없다
@@ -214,6 +225,21 @@ export interface PendingTool {
   tool: string;
   input: string;
   kind: "tool" | "question" | "plan";
+  /** 훅이 앱의 답을 기다리는 칸의 번호 (훅 점검 1번) — 있어야 [허용] · [거부]가 그 칸에 간다. 없으면 페인에서 답한다 */
+  id?: number;
+  /** 그 훅이 기다리기 시작한 시각 epoch ms (훅 점검 12번) — 카드마다 570초를 따로 잰다 */
+  sinceMs?: number;
+  /** 저장소 경계가 물은 호출이면 그 사유 (경계 작업 6번) — 있으면 [이 폴더 같이 쓰기]를 걸고 [이 실행 동안 허용]은 걸지 않는다 */
+  boundary?: BoundaryAsk;
+  /** [이 실행 동안 허용]으로 열 규칙 글 (구현 요청 B 6번 · 사용자 결정 2026-12-24 "이 실행 동안만") — Claude Code의 제안 중
+   *  allow인 addRules만, 셸 · 실행기 · 와일드카드만 · 홈 · 루트를 덮는 규칙은 Rust가 걷었다(launch::run_rules). 비면 버튼이 없다 */
+  runRules?: string[];
+}
+
+/** 저장소 경계가 물은 호출 — 가드의 사유와, 같이 써도 되는 폴더에 넣을 후보 폴더 */
+export interface BoundaryAsk {
+  reason: string;
+  folders: string[];
 }
 
 /** agent-state 이벤트·스냅숏의 반영 페이로드 (PRD D §7.1) — 인터페이스·구현·수신부가 공유한다 */
@@ -223,6 +249,7 @@ export interface AgentStateApply {
   status?: AgentStatus;
   waitingFor?: string;
   pendingTool?: PendingTool; // 0.6 §13-4 · C2
+  pendingTools?: PendingTool[]; // 훅 점검 1번 — 카드 전부
   stalled?: boolean; // 0.6 A5 · C2
   contextPct?: number; // 0.6 토큰 #5
   rateLimit?: RateLimit; // 0.6 F1
@@ -506,26 +533,116 @@ export function trimStream(msgs: ConversationMessage[], wsId: string | undefined
   return removed;
 }
 
-/** PRD D §4.5.1 번역표 */
-export function translatePermissions(p: Permissions): RuntimeFlags {
+// ── 묻지 않고 돌릴 명령 (구현 요청 B 5번 · 사용자 결정 2026-12-24) ──
+// 직무에 적은 명령을 그 직무 세션에만 `--allowedTools "Bash(<명령> *)"`로 싣는다. 2.1.357 -p 실측: `Bash(npm test *)`는
+// `npm test` · `npm test -- --flag`를 묻지 않고 `npm run test`는 묻는다. 여러 명령을 이은 줄은 덮지 않은 부분만 묻는다.
+// 같은 규칙이 --disallowedTools에도 있으면 거부가 이긴다 — commit · push 금지는 그대로 선다. auto 모드는 쓰지 않는다.
+// 규칙은 앞부분 일치라 뒤에 아무 인자나 붙는다 — 그래서 셸 · 실행기 · 지우기 명령과 도구 전체는 받지 않는다.
+// 목록은 Rust launch.rs(마지막 관문)와 같다 — 한쪽을 고치면 다른 쪽도 고친다
+
+/** 첫 낱말이 이것이면 그 뒤에 아무 명령이나 올 수 있다 — 셸 · 해석기 · 남의 명령을 돌리는 실행기 */
+const LAUNCHERS = new Set([
+  "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "ash", "busybox", "pwsh", "powershell", "cmd", "wsl",
+  "python", "python2", "python3", "py", "pypy", "pypy3", "ipython", "node", "nodejs", "deno", "bunx", "npx", "pnpx",
+  "tsx", "ts-node", "ruby", "irb", "perl", "php", "lua", "luajit", "osascript", "uvx", "env", "xargs", "sudo",
+  "su", "doas", "eval", "exec", "source", ".", "command", "builtin", "nohup", "nice", "time", "timeout", "watch",
+  "stdbuf", "unbuffer", "script", "expect", "parallel", "find", "awk", "gawk", "mawk", "nawk", "ssh", "open",
+  "start",
+]);
+/** 두 낱말로 실행기가 되는 것 — `npm exec`는 npx와 같다 */
+const LAUNCHER_PAIRS = new Set([
+  "npm exec", "npm x", "pnpm exec", "pnpm dlx", "yarn exec", "yarn dlx", "bun x", "uv run", "uv tool",
+  "poetry run", "pipenv run", "bundle exec", "go run", "deno run", "git -c", "git --config-env",
+]);
+/** 이것만 적으면 도구 전체가 열린다 — 하위 명령까지 적게 한다 */
+const MULTI_TOOLS = new Set([
+  "npm", "pnpm", "yarn", "bun", "cargo", "go", "make", "git", "uv", "pip", "pip3", "gradle", "gradlew", "mvn",
+  "dotnet", "docker", "kubectl", "swift", "xcodebuild", "bundle", "poetry", "pipenv", "composer", "gem", "brew",
+  "rake", "just",
+]);
+/** 스크립트 이름이 없으면 모든 스크립트가 열린다 */
+const SCRIPT_RUNNERS = new Set(["npm run", "pnpm run", "yarn run", "bun run"]);
+/** 지우기 · 옮기기 · 내려받기 — 뒤에 붙는 인자로 아무 경로나 건드릴 수 있다 */
+const RISKY = new Set(["rm", "rmdir", "mv", "dd", "chmod", "chown", "shred", "truncate", "curl", "wget", "scp", "rsync", "kill", "killall", "pkill"]);
+// eqmux _hook · _guard · _statusline은 Claude Code 훅이 부르는 앱 내부 명령이다 — 에이전트가 부르면 상태 · 승인함을 꾸민다 (교차 검토 B-1)
+const RISKY_PAIRS = new Set(["git clean", "git reset", "eqmux _hook", "eqmux _guard", "eqmux _statusline"]);
+
+export type AllowIssue = "empty" | "wildcard" | "chars" | "launcher" | "risky" | "broad";
+
+/** 화면 문구 (t의 키) — 렌더 시점에 t()로 부른다 */
+export const ALLOW_ISSUE_TEXT: Record<AllowIssue, string> = {
+  empty: "빈 명령입니다",
+  wildcard: "와일드카드(*)는 넣지 않습니다 — 명령 앞부분만 적으면 뒤에 붙는 인자까지 덮입니다",
+  chars: "셸 기호 · 따옴표는 넣을 수 없습니다 — 영문 · 숫자와 . _ - + / : @ = 만 씁니다",
+  launcher: "셸 · 실행기로 시작하는 명령은 넣을 수 없습니다 — 그 뒤에 아무 명령이나 올 수 있습니다",
+  risky: "지우기 · 옮기기 · 내려받기 명령은 넣을 수 없습니다 — 뒤에 붙는 인자로 아무 경로나 건드립니다",
+  broad: "하위 명령까지 적습니다 (예: npm test) — 도구 전체를 열면 아무 명령이나 돌 수 있습니다",
+};
+
+/** 앞뒤 공백을 걷고 겹친 공백을 하나로 */
+export const normalizeAllowCommand = (raw: string): string => raw.trim().split(/\s+/).filter(Boolean).join(" ");
+
+/** 편집 칸의 글 → 명령 목록 — 쉼표 · 줄바꿈으로 가르고, 빈 것 · 중복은 뺀다 */
+export function parseAllowCommands(text: string): string[] {
+  const out: string[] = [];
+  for (const raw of text.split(/[,\n\r]/)) {
+    const c = normalizeAllowCommand(raw);
+    if (c && !out.includes(c)) out.push(c);
+  }
+  return out;
+}
+
+/** 명령 하나의 문제 — 없으면 undefined. Rust launch::command_issue와 같은 판정이다 */
+export function allowCommandIssue(cmd: string): AllowIssue | undefined {
+  const words = cmd.split(" ");
+  if (!cmd || words.some((w) => !w)) return "empty";
+  if (cmd.includes("*")) return "wildcard";
+  if (!/^[A-Za-z0-9 ._\-+/:@=]+$/.test(cmd)) return "chars";
+  const first = words[0];
+  const base = (first.split("/").pop() ?? first).toLowerCase().replace(/\.exe$/, "");
+  const pair = words.length > 1 ? `${base} ${words[1]}` : undefined;
+  if (first.includes("=") || LAUNCHERS.has(base) || (pair && LAUNCHER_PAIRS.has(pair))) return "launcher";
+  if (RISKY.has(base) || (pair && RISKY_PAIRS.has(pair))) return "risky";
+  if ((words.length === 1 && MULTI_TOOLS.has(base)) || (words.length === 2 && pair && SCRIPT_RUNNERS.has(pair))) return "broad";
+  return undefined;
+}
+
+/** 직무의 명령 → `--allowedTools` 규칙. 검사를 지나지 못한 명령은 싣지 않는다 */
+export function allowRules(cmds: string[] | undefined): string[] {
+  const ok: string[] = [];
+  for (const raw of cmds ?? []) {
+    const c = normalizeAllowCommand(raw);
+    if (c && !allowCommandIssue(c) && !ok.includes(c)) ok.push(c);
+  }
+  return ok.map((c) => `Bash(${c} *)`);
+}
+
+/** PRD D §4.5.1 번역표 — allowCommands는 직무의 묻지 않고 돌릴 명령 (구현 요청 B 5번) */
+export function translatePermissions(p: Permissions, allowCommands?: string[]): RuntimeFlags {
+  const allowedTools = allowRules(allowCommands);
   if (!p.write) {
-    return { permissionMode: "manual", disallowedTools: ["Edit", "Write", "NotebookEdit"] };
+    return { permissionMode: "manual", disallowedTools: ["Edit", "Write", "NotebookEdit"], allowedTools };
   }
   if (!p.commit) {
     return {
       permissionMode: "acceptEdits",
       disallowedTools: ["Bash(git commit *)", "Bash(git push *)"],
+      allowedTools,
     };
   }
   if (!p.push) {
-    return { permissionMode: "acceptEdits", disallowedTools: ["Bash(git push *)"] };
+    return { permissionMode: "acceptEdits", disallowedTools: ["Bash(git push *)"], allowedTools };
   }
-  return { permissionMode: "acceptEdits", disallowedTools: [] };
+  return { permissionMode: "acceptEdits", disallowedTools: [], allowedTools };
 }
 
-export function flagsToString(f: RuntimeFlags, sessionId?: string): string {
+/** extra(스폰 결과)가 있으면 실제로 실린 --allowedTools · --add-dir을 보인다 (구현 요청 B) */
+export function flagsToString(f: RuntimeFlags, sessionId?: string, extra?: LaunchExtra): string {
   const parts = [`--permission-mode ${f.permissionMode}`];
   if (f.disallowedTools.length) parts.push(`--disallowedTools ${f.disallowedTools.join(" ")}`);
+  const allowed = extra?.allowedTools ?? f.allowedTools;
+  if (allowed.length) parts.push(`--allowedTools ${allowed.join(" ")}`);
+  for (const d of extra?.addDirs ?? []) parts.push(`--add-dir ${d}`);
   if (sessionId) parts.push(`--session-id ${sessionId}`);
   return parts.join(" ");
 }
@@ -541,13 +658,16 @@ export function codexFlagsToString(f: RuntimeFlags, sessionId?: string): string 
   ];
   const git = f.disallowedTools.filter((d) => d.startsWith("Bash(git "));
   if (git.length) parts.push(`(지시로만: ${git.join(" ")})`);
+  // 묻지 않고 돌릴 명령은 Codex에 싣지 않는다 (구현 요청 B 5번 — Codex 미검증). 실린 것처럼 보이지 않게 밝힌다
+  if (f.allowedTools.length) parts.push(`(Codex 미적용: ${f.allowedTools.join(" ")})`);
   if (sessionId) parts.push(`resume ${sessionId}`);
   return parts.join(" ");
 }
 
-/** 엔진별 실행 플래그 문자열 — 세션 상세의 "실제/예상 실행 플래그"와 스폰 기록(B39)이 같이 쓴다 */
-export function agentFlagsToString(cli: AgentCliId | undefined, f: RuntimeFlags, sessionId?: string): string {
-  return cli === "codex" ? codexFlagsToString(f, sessionId) : flagsToString(f, sessionId);
+/** 엔진별 실행 플래그 문자열 — 세션 상세의 "실제/예상 실행 플래그"와 스폰 기록(B39)이 같이 쓴다.
+ *  extra는 스폰 결과(Claude만 — Codex에는 앱이 더하는 인자가 없다) */
+export function agentFlagsToString(cli: AgentCliId | undefined, f: RuntimeFlags, sessionId?: string, extra?: LaunchExtra): string {
+  return cli === "codex" ? codexFlagsToString(f, sessionId) : flagsToString(f, sessionId, extra);
 }
 
 /** 상태 표시 문구 (U29) — 한국어 화면은 한국어, 영어 화면은 원래 표기(busy·waiting… — 모노 대문자).

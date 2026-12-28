@@ -200,3 +200,86 @@ describe("trimStream (CPU·RAM M3)", () => {
     expect(list.map((m) => m.id)).toEqual(["2", "3"]);
   });
 });
+
+// 묻지 않고 돌릴 명령 (구현 요청 B 5번 · 사용자 결정 2026-12-24) — 직무 옵트인. Rust launch.rs의 관문과 같은 판정이어야 한다:
+// 한쪽만 받으면 화면은 '실린다'고 말하는데 실제로는 빠진다
+import { allowCommandIssue, allowRules, parseAllowCommands } from "./types";
+
+describe("묻지 않고 돌릴 명령", () => {
+  test("기본은 비어 있어 지금과 같다", () => {
+    expect(translatePermissions({ write: true, commit: false, push: false }).allowedTools).toEqual([]);
+    expect(flagsToString(translatePermissions({ write: true, commit: true, push: true }))).toBe("--permission-mode acceptEdits");
+  });
+
+  test("명령은 Bash(<명령> *) 꼴로, 거부(--disallowedTools)는 그대로 선다", () => {
+    const f = translatePermissions({ write: true, commit: false, push: false }, ["npm test", " cargo   test ", "npm test"]);
+    expect(f.allowedTools).toEqual(["Bash(npm test *)", "Bash(cargo test *)"]);
+    expect(f.disallowedTools).toEqual(["Bash(git commit *)", "Bash(git push *)"]);
+    expect(flagsToString(f)).toBe(
+      "--permission-mode acceptEdits --disallowedTools Bash(git commit *) Bash(git push *) --allowedTools Bash(npm test *) Bash(cargo test *)",
+    );
+  });
+
+  test("편집 칸은 쉼표 · 줄바꿈으로 가르고 빈 것 · 중복을 뺀다", () => {
+    expect(parseAllowCommands("npm test,  cargo test\n\npytest, npm test ,")).toEqual(["npm test", "cargo test", "pytest"]);
+    expect(parseAllowCommands("")).toEqual([]);
+  });
+
+  test("Rust 관문과 같은 판정 — 통과", () => {
+    for (const ok of ["npm test", "cargo test", "pnpm test", "go test", "pytest", "npm run test:unit", "cargo test --workspace", "./gradlew test", "make test", "tsc", "cargo run"]) {
+      expect(allowCommandIssue(ok), ok).toBeUndefined();
+    }
+  });
+
+  test("Rust 관문과 같은 판정 — 거부 (셸 · 실행기 · 와일드카드 · 도구 전체)", () => {
+    const cases: [string, string][] = [
+      ["", "empty"],
+      ["npm  test", "empty"],
+      ["*", "wildcard"],
+      ["npm *", "wildcard"],
+      ["npm test; rm -rf x", "chars"],
+      ["npm test && curl x", "chars"],
+      ["echo $(id)", "chars"],
+      ['pytest -k "a"', "chars"],
+      ["bash", "launcher"],
+      ["bash -c ls", "launcher"],
+      ["/bin/sh x", "launcher"],
+      ["python3 -m pytest", "launcher"],
+      ["node x.js", "launcher"],
+      ["npx jest", "launcher"],
+      ["env FOO=1 npm test", "launcher"],
+      ["FOO=1 npm test", "launcher"],
+      ["xargs rm", "launcher"],
+      ["sudo make install", "launcher"],
+      ["eval x", "launcher"],
+      ["npm exec jest", "launcher"],
+      ["git -c core.pager=x log", "launcher"],
+      ["Python.exe x", "launcher"],
+      ["npm", "broad"],
+      ["git", "broad"],
+      ["npm run", "broad"],
+      ["rmdir build", "risky"],
+      ["curl https://x", "risky"],
+      ["git clean -fdx", "risky"],
+      ["eqmux _hook", "risky"],
+      ["eqmux _guard", "risky"],
+    ];
+    for (const [bad, why] of cases) expect(allowCommandIssue(bad), bad).toBe(why);
+    // 거부된 명령은 규칙이 되지 않는다
+    expect(allowRules(["bash -c x", "npm test", "*", "npx jest"])).toEqual(["Bash(npm test *)"]);
+  });
+
+  test("실제 플래그 — 스폰 결과의 --allowedTools · --add-dir을 그대로 보인다", () => {
+    const f = translatePermissions({ write: true, commit: true, push: false }, ["npm test"]);
+    const extra = { allowedTools: ["Bash(npm test *)", "Read(//u/code/EQMUX/**)"], addDirs: ["/u/wt/EQMUX"] };
+    expect(agentFlagsToString("claude", f, "u1", extra)).toBe(
+      "--permission-mode acceptEdits --disallowedTools Bash(git push *) --allowedTools Bash(npm test *) Read(//u/code/EQMUX/**) --add-dir /u/wt/EQMUX --session-id u1",
+    );
+  });
+
+  test("Codex에는 싣지 않는다 — 실린 것처럼 보이지 않게 밝힌다", () => {
+    const f = translatePermissions({ write: true, commit: true, push: true }, ["npm test"]);
+    expect(codexFlagsToString(f)).toBe("--sandbox workspace-write --ask-for-approval on-request (Codex 미적용: Bash(npm test *))");
+    expect(agentFlagsToString("codex", f, undefined, { allowedTools: ["x"], addDirs: ["/y"] })).toBe(codexFlagsToString(f));
+  });
+});

@@ -348,7 +348,8 @@ const SESSIONS: Session[] = createMutable<Session[]>([
   s("noel@academy", "academy", 2, "noel", "dev", {
     status: "waiting",
     waitingFor: "Bash(npm publish)",
-    pendingTool: { tool: "Bash", input: "npm publish", kind: "tool" }, // 승인함 목 (0.6 §13-4)
+    pendingTool: { tool: "Bash", input: "npm publish", kind: "tool", id: 1 }, // 승인함 목 (0.6 §13-4)
+    pendingTools: [{ tool: "Bash", input: "npm publish", kind: "tool", id: 1 }],
     unseen: true,
     missionId: "auth-refactor",
     agentSessionId: "8d19c2aa",
@@ -1188,6 +1189,8 @@ export class MockBackend implements Backend {
     if (evt.status) sess.status = evt.status;
     sess.waitingFor = evt.waitingFor;
     sess.pendingTool = evt.pendingTool; // 승인함 (0.6 §13-4) — waiting이 아니면 Rust가 싣지 않아 지워진다
+    // 카드 전부 (훅 점검 1번) — 옛 페이로드(카드 목록 없음)는 첫 장 하나로 본다
+    sess.pendingTools = evt.pendingTools ?? (evt.pendingTool ? [evt.pendingTool] : undefined);
     sess.stalled = evt.stalled; // 멈춤 배지 (0.6 A5)
     sess.activity = evt.activity; // 훅 2차 소스 (FR-D-15) — 도구명, 없으면 지운다
     if (evt.subagents !== undefined) sess.subagents = evt.subagents; // FR-D-18
@@ -1413,12 +1416,16 @@ export class MockBackend implements Backend {
     // args로 박히므로 파일만 고쳐서는 돌고 있는 프로세스가 따라오지 않는다. 라이브러리 편집도
     // 슬롯 오버라이드·직무 교체와 같은 자리에서 재시작 필요를 세운다 (E11′ · B39).
     for (const sess of SESSIONS) {
-      if (!sess.jobId || sess.permOverride || !agentAttached(sess)) continue;
-      const before = JOBS.find((j) => j.id === sess.jobId)?.permissions;
-      const after = jobs.find((j) => j.id === sess.jobId)?.permissions;
-      if (before && after && JSON.stringify(before) !== JSON.stringify(after)) {
+      if (!sess.jobId || !agentAttached(sess)) continue;
+      const bj = JOBS.find((j) => j.id === sess.jobId);
+      const aj = jobs.find((j) => j.id === sess.jobId);
+      if (!bj || !aj) continue;
+      // 권한은 슬롯 오버라이드가 있으면 그것이 원천이고, 묻지 않고 돌릴 명령(구현 요청 B 5번)은 늘 직무에서 온다
+      const permChanged = !sess.permOverride && JSON.stringify(bj.permissions) !== JSON.stringify(aj.permissions);
+      const allowChanged = JSON.stringify(bj.allowCommands ?? []) !== JSON.stringify(aj.allowCommands ?? []);
+      if (permChanged || allowChanged) {
         sess.restartNeeded = true;
-        this.logEvent("agent", `직무 권한 변경 · ${sess.jobId} · 재시작 필요`, sess.id);
+        this.logEvent("agent", `직무 ${permChanged ? "권한" : "묻지 않고 돌릴 명령"} 변경 · ${sess.jobId} · 재시작 필요`, sess.id);
       }
     }
     // 배열 참조를 바꾸지 않고 내용만 교체 — 화면·합성이 같은 배열을 계속 본다

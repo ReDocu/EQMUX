@@ -31,6 +31,7 @@ mod owns; // 직함별 담당 경로 (W5)
 mod history; // §4 과거 세션 검색 (W3)
 pub(crate) mod ipc;
 mod job;
+mod launch; // 관리 세션 기동 인자의 판단 — --add-dir · 슬롯 읽기 규칙 · 신뢰 창 예고 · git 금지 (구현 요청 B)
 #[cfg(target_os = "macos")]
 mod macproc;
 pub(crate) mod library;
@@ -968,6 +969,7 @@ async fn pty_spawn(
         // 셸 시작 파일 — 모든 zsh·bash 페인. shim은 저장소 페인(EQMUX_REPO)에서만 앞에 둔다(B343: 로그인 셸의
         // path_helper가 밀어도 되찾는다). 셸 통합 표식(OSC 133, FR-C-26)은 어느 페인에서나 낸다. Windows는 PowerShell 페인만
         let init = app.path().app_data_dir().ok().map(|r| r.join("shell")).filter(|d| d.is_dir());
+        let settings_file = app.path().app_data_dir().ok().map(|r| r.join("settings.json").to_string_lossy().into_owned());
         let builders = shell_candidates(shell)
             .into_iter()
             .map(|c| {
@@ -1012,6 +1014,10 @@ async fn pty_spawn(
                 }
                 if let Some(rf) = &role_file {
                     b.env("EQMUX_ROLE_FILE", rf);
+                }
+                // 손으로 띄운 claude의 가드가 같이 써도 되는 폴더 · 표시 언어를 읽는다 — 없으면 macOS에서 둘 다 빠졌다 (2026-12-24)
+                if let Some(sf) = &settings_file {
+                    b.env("EQMUX_SETTINGS_FILE", sf);
                 }
                 if let Some(tf) = &team_md {
                     b.env("EQMUX_TEAM_FILE", tf);
@@ -1540,6 +1546,7 @@ fn agent_spawn_inner(
     name: String,
     permission_mode: String,
     disallowed: Vec<String>,
+    allowed: Vec<String>,
     cols: u16,
     rows: u16,
     uuid: String,
@@ -1547,7 +1554,7 @@ fn agent_spawn_inner(
     cli: String,
     transcript: Option<String>,
     carry: Option<String>,
-) -> Result<String, String> {
+) -> Result<launch::SpawnOut, String> {
     if !Path::new(&cwd).is_dir() {
         // 기동과 재개가 같은 길이다 — 문구가 둘 다에 맞게, 어느 폴더인지 말한다 (B207)
         return Err(if resume {
@@ -1565,7 +1572,7 @@ fn agent_spawn_inner(
         if alive {
             if let Some((cur, t)) = find_tracked(&app, &id) {
                 if t.last_status != "dead" {
-                    return Ok(cur);
+                    return Ok(launch::SpawnOut { uuid: cur, reattached: true, ..Default::default() });
                 }
             }
             kill_pty_for_restart(&app, &id);
@@ -1585,6 +1592,8 @@ fn agent_spawn_inner(
     // §4.1.1 커맨드라인 계약 — bypassPermissions는 어떤 경로로도 만들지 않는다.
     // 엔진별 인자의 뜻은 agent.rs가 안다 (FR-D-60) — 여기서는 순서만 짠다.
     let mut args: Vec<String> = Vec::new();
+    // 기동 때 앱이 스스로 더하는 Claude 인자 (구현 요청 B) — 표시용으로 스폰 결과에 실어 돌려준다
+    let mut out = launch::SpawnOut { uuid: uuid.clone(), ..Default::default() };
     if codex {
         // CodexAdapter (M37) — 세션 id는 Codex가 정하므로 --session-id가 없고 재개는 `resume <id>`.
         // 훅은 `-c` 인라인으로, 권한은 샌드박스 + 승인 정책으로 번역된다.
@@ -1602,13 +1611,34 @@ fn agent_spawn_inner(
             args.push("--session-id".into()); // FR-D-01 — 앱 발급 UUID가 재개 앵커
             args.push(uuid.clone());
         }
-        args.push("--name".into());
-        args.push(name.clone());
+        // @ 목록에 보일 이름 = 페인 헤더 이름 "01 EQMUX" (ipc::claude_name), 디렉터리에 아직 없으면 세션 이름.
+        // 띄울 때의 이름이다 — 그 뒤에 페인 이름을 바꾸면 다음에 띄우는 claude부터 따른다.
+        // 한 번만 싣는다: 둘이면 Claude가 뒤엣것을 쓴다 (구현 요청 B 3번 · launch::claude_display_name)
+        if let Some(n) = launch::claude_display_name(ipc::claude_name(&id), &name) {
+            args.push("--name".into());
+            args.push(n);
+        }
         args.extend(permission_mode_args(&permission_mode));
         if !disallowed.is_empty() {
             args.push("--disallowedTools".into());
             args.push(disallowed.join(","));
         }
+        // 묻지 않고 돌릴 명령 (구현 요청 B 5번 · 사용자 결정 2026-12-24 — 역할 옵트인, 기본은 빈 목록) +
+        // 슬롯 세션의 저장소 읽기 규칙 (1번). 같은 규칙이 --disallowedTools에도 있으면 거부가 이긴다(실측)
+        out.allowed_tools = launch::allowed_command_rules(&allowed);
+        out.allowed_tools.extend(launch::session_slot_read_rule(&cwd));
+        if !out.allowed_tools.is_empty() {
+            args.push("--allowedTools".into());
+            args.push(out.allowed_tools.join(","));
+        }
+        // 저장소 밖에 있는 같은 저장소의 작업 트리 (1번) — 기동 때 있는 것만 받는다(없는 경로는 Claude가 조용히 버린다)
+        out.add_dirs = launch::session_add_dirs(&cwd);
+        for d in &out.add_dirs {
+            args.push("--add-dir".into());
+            args.push(d.clone());
+        }
+        // 처음 여는 폴더면 신뢰 창이 뜬다(기본값 'No, exit') — 사람에게 미리 알린다 (2번). ~/.claude.json은 읽기만 한다
+        out.trust_prompt = launch::claude_trust_prompt(&cwd);
     }
     // 역할 주입 (FR-D-05 · FR-E-40~43) — 파일이 원본, 프롬프트는 2줄 포인터.
     // 역할 파일이 없는 세션(역할 미부여)은 아무것도 주입하지 않는다.
@@ -1657,12 +1687,6 @@ fn agent_spawn_inner(
     } else {
         args.push("--append-system-prompt".into());
         args.push(sys);
-        // @ 목록에 보일 이름 = 페인 헤더 이름 "01 EQMUX" (ipc::claude_name). 띄울 때의 이름이다 —
-        // 그 뒤에 페인 이름을 바꾸면 다음에 띄우는 claude부터 따른다
-        if let Some(n) = ipc::claude_name(&id) {
-            args.push("--name".into());
-            args.push(n);
-        }
     }
     // 상태 줄 표시 모드(FR-D-19)의 원본 경로 — settings_save가 쓰는 그 파일 그대로
     let settings_file = app
@@ -1704,6 +1728,7 @@ fn agent_spawn_inner(
                 name,
                 permission_mode,
                 disallowed,
+                allowed,
                 last_status: "starting".into(),
                 status_ms: workspace::now_ms(),
                 last_waiting: None,
@@ -1752,7 +1777,7 @@ fn agent_spawn_inner(
             ..Default::default() // 나머지(완료·승인함·멈춤·컨텍스트·한도)는 기동 순간 비어 있다
         },
     );
-    Ok(uuid)
+    Ok(out)
 }
 
 /// 이 세션의 마지막 한 줄 요약 (M35) — 앱을 껐다 켜도 남는 DB 값
@@ -1813,18 +1838,20 @@ async fn agent_spawn(
     name: String,
     permission_mode: String,
     disallowed_tools: Vec<String>,
+    allowed_tools: Option<Vec<String>>,
     cols: u16,
     rows: u16,
     cli: Option<String>,
     carry_recap: Option<bool>,
-) -> Result<String, String> {
+) -> Result<launch::SpawnOut, String> {
     run_spawn(move || {
         // Codex의 uuid는 자리표시다 (M37) — SessionStart 훅이 진짜 스레드 id로 바꿔 단다
         let uuid = uuid::Uuid::new_v4().to_string();
         let cli = agent::normalize_cli(cli.as_deref());
         // 새로 시작 (요약 이월) — 사람이 그 버튼을 눌렀을 때만 온다. 요약은 DB가 원본이다 (M35)
         let carry = carry_recap.unwrap_or(false).then(|| last_recap(&app, &workspace, &id)).flatten();
-        agent_spawn_inner(app, id, workspace, cwd, name, permission_mode, disallowed_tools, cols, rows, uuid, false, cli, None, carry)
+        let allowed = allowed_tools.unwrap_or_default();
+        agent_spawn_inner(app, id, workspace, cwd, name, permission_mode, disallowed_tools, allowed, cols, rows, uuid, false, cli, None, carry)
     })
     .await
 }
@@ -1975,10 +2002,12 @@ async fn agent_resume(
     name: String,
     permission_mode: String,
     disallowed_tools: Vec<String>,
+    allowed_tools: Option<Vec<String>>,
     cols: u16,
     rows: u16,
     cli: Option<String>,
-) -> Result<String, String> {
+) -> Result<launch::SpawnOut, String> {
+    let allowed_tools = allowed_tools.unwrap_or_default();
     run_spawn(move || {
         let (uuid, t) = match find_tracked(&app, &id) {
             Some(x) => x,
@@ -2006,6 +2035,7 @@ async fn agent_resume(
                         name,
                         permission_mode: permission_mode.clone(),
                         disallowed: disallowed_tools.clone(),
+                        allowed: allowed_tools.clone(),
                         last_status: "dead".into(),
                         last_waiting: None,
                         pty_gen: 0,
@@ -2025,9 +2055,13 @@ async fn agent_resume(
         if restart_cli(&t.cli, cli.as_deref()).1 {
             return Err("엔진이 바뀌어 이전 대화를 재개할 수 없습니다 — 기동하면 새 엔진으로 새로 시작합니다".into());
         }
-        // 채택 세션(손기동)의 추적에는 기동 설정이 없다 — 슬롯(프런트)이 보낸 값으로 띄운다 (훅 점검 2번)
-        let (permission_mode, disallowed) =
-            if t.adopted { (permission_mode, disallowed_tools) } else { (t.permission_mode, t.disallowed) };
+        // 채택 세션(손기동)의 추적에는 기동 설정이 없다 — 슬롯(프런트)이 보낸 값으로 띄운다 (훅 점검 2번).
+        // 묻지 않고 돌릴 명령도 권한과 같다 — 재개는 돌던 값을 잇고, 바뀐 값은 권한 재시작이 싣는다
+        let (permission_mode, disallowed, allowed) = if t.adopted {
+            (permission_mode, disallowed_tools, allowed_tools)
+        } else {
+            (t.permission_mode, t.disallowed, t.allowed)
+        };
         kill_pty_for_restart(&app, &id);
         agent_spawn_inner(
             app,
@@ -2037,6 +2071,7 @@ async fn agent_resume(
             t.name,
             permission_mode,
             disallowed,
+            allowed,
             cols,
             rows,
             uuid,
@@ -2080,10 +2115,11 @@ async fn agent_restart(
     id: String,
     permission_mode: String,
     disallowed_tools: Vec<String>,
+    allowed_tools: Option<Vec<String>>,
     cols: u16,
     rows: u16,
     cli: Option<String>,
-) -> Result<String, String> {
+) -> Result<launch::SpawnOut, String> {
     run_spawn(move || {
         let Some((uuid, t)) = find_tracked(&app, &id) else {
             return Err("재시작 대상 없음 — 이 세션에서 실행된 에이전트가 없습니다".into());
@@ -2104,6 +2140,7 @@ async fn agent_restart(
             t.name,
             permission_mode,
             disallowed_tools,
+            allowed_tools.unwrap_or_default(),
             cols,
             rows,
             uuid,
@@ -3076,8 +3113,9 @@ fn find_chrome() -> Option<std::path::PathBuf> {
 /// (claude_builders가 앱 폴더를 PATH 앞에 붙인다). 매 기동 때 다시 써서 형식을 앱이 소유한다.
 fn write_hook_settings(root: &Path, lang: &str) {
     let guard = serde_json::json!({
-        // 읽기 도구(Read·Grep·Glob)는 걸지 않는다 — 밖은 읽기만 된다 (사용자 결정 2026-11-21)
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
+        // 읽기 도구(Read·Grep·Glob)는 걸지 않는다 — 밖은 읽기만 된다 (사용자 결정 2026-11-21).
+        // Monitor도 셸 명령을 돌린다 — 빠져 있어 같은 `rm -rf 밖`이 Bash로는 막히고 Monitor로는 통과했다 (2026-12-24)
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Monitor",
         "hooks": [{ "type": "command", "command": "eqmux _guard", "timeout": 5 }]
     });
     write_claude_shim(root, &guard, lang);
@@ -3187,6 +3225,7 @@ fn write_claude_shim(root: &Path, guard: &serde_json::Value, lang: &str) {
             ":run",
             r#"set "NAMEARG=""#,
             r#"if defined EQMUX_TITLE set NAMEARG=--name "%EQMUX_TITLE%""#,
+            r#"set "EQMUX_SHIM=1""#,
             &format!(r#"claude --settings "%~dp0..\guard-settings.json" --append-system-prompt "{rule}" %NAMEARG% %*"#),
             "",
         ]
@@ -3199,6 +3238,7 @@ fn write_claude_shim(root: &Path, guard: &serde_json::Value, lang: &str) {
         &sh,
         format!(
             "{}[ -n \"$EQMUX_TITLE\" ] && set -- --name \"$EQMUX_TITLE\" \"$@\"\n\
+             export EQMUX_SHIM=1\n\
              exec claude --settings \"$self/../guard-settings.json\" --append-system-prompt \"{rule}\" \"$@\"\n",
             "#!/bin/sh\nself=$(cd \"$(dirname \"$0\")\" && pwd)\n\
          PATH=$(printf '%s' \"$PATH\" | tr ':' '\\n' | grep -vxF \"$self\" | paste -sd: -)\n\
@@ -4056,7 +4096,7 @@ mod tests {
         let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
         assert!(pre.iter().any(|h| h["hooks"][0]["command"] == "eqmux _hook PreToolUse" && h.get("matcher").is_none()));
         assert!(pre.iter().any(|h| h["hooks"][0]["command"] == "eqmux _guard"
-            && h["matcher"].as_str().is_some_and(|m| ["Edit", "Write", "Bash", "PowerShell"].iter().all(|x| m.split('|').any(|t| t == *x))
+            && h["matcher"].as_str().is_some_and(|m| ["Edit", "Write", "Bash", "PowerShell", "Monitor"].iter().all(|x| m.split('|').any(|t| t == *x))
                 && !m.split('|').any(|t| t == "Read" || t == "Grep" || t == "Glob"))),
             "저장소 경계 훅은 쓰기 도구와 셸 도구에만 걸린다 — 읽기는 어디든 된다");
         // 셸 페인 shim — 경계 훅 하나만 실은 설정을 진짜 claude에 넘긴다
@@ -4072,6 +4112,7 @@ mod tests {
         // 답 언어 — 앱 설정이 영어면 영어로. 손으로 띄운 claude에도 실린다
         assert!(sh.contains(r#"--append-system-prompt "Reply to the human user in English;"#), "{sh}");
         assert!(sh.contains(r#"set -- --name "$EQMUX_TITLE" "$@""#), "페인 이름을 @ 목록 이름으로: {sh}");
+        assert!(sh.contains("export EQMUX_SHIM=1\nexec claude"), "가드가 사람이 띄운 claude인 줄 안다: {sh}");
         // 셸 시작 파일 (B343) — 사용자 파일을 읽고 끝에 shim을 맨 앞으로. 절대 경로 없음
         #[cfg(unix)]
         {
@@ -4108,6 +4149,7 @@ mod tests {
             assert!(cmd.contains("--show-cdup") && cmd.contains(r#"set "EQMUX_REPO=%CD:\=/%""#), "U221 — cd한 저장소를 따른다: {cmd}");
             assert!(cmd.contains(r#"--append-system-prompt "Reply to the human user in English;"#), "{cmd}");
             assert!(cmd.contains(r#"set NAMEARG=--name "%EQMUX_TITLE%""#) && cmd.contains("%NAMEARG% %*"), "{cmd}");
+            assert!(cmd.contains(r#"set "EQMUX_SHIM=1""#), "{cmd}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
