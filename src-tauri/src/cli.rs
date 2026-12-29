@@ -5521,6 +5521,20 @@ fn top_dir(p: &str) -> Option<String> {
     Some(format!("{a}/{b}"))
 }
 
+/// Windows 드라이브 낱말 (`c:`)
+fn is_drive(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// `..`을 접어 뿌리(`/` · Windows 드라이브 `d:` · `d:/`)에 닿은 경로 낱말 — top_dir이 없어 경로로 풀리지 않던 꼴이다.
+/// 저장소가 뿌리 바로 아래(`D:\app` · `/app`)면 `rm -rf ..` · `find -f.. -delete`가 뿌리째 지우는데 통과했다
+/// (Windows CI 2026-12-29). `..` 없는 낱말(`/c` · `/f` — Windows 스위치, 뿌리 `/` 그 자체)은 예전처럼 건너뛴다
+fn root_by_dots(raw: &str, norm: &str) -> Option<String> {
+    let root = norm == "/" || is_drive(norm.trim_end_matches('/'));
+    (root && raw.split(['/', '\\']).any(|s| s == "..")).then(|| if norm.ends_with(':') { format!("{norm}/") } else { norm.to_string() })
+}
+
 /// 지우는 단계의 대상을 모르는가 (8번) — 변수 · 명령 치환이 든 낱말(`rm -rf "$d"` · `rm $(ls 밖)`), 입력으로 받는 것
 /// (xargs · parallel · `% Delete` · 낱말 대상이 없는 지우기 — PowerShell 파이프의 Remove-Item), 무엇을 돌릴지 모르는 것
 /// (eval · `$cmd` · 메서드 호출). 앞 단계의 밖 경로가 파이프 · 변수로 건너올 수 있다(`ls 밖 | xargs rm`). find · git ·
@@ -6285,7 +6299,11 @@ fn repo_guard_verdict(
                 if t.starts_with('-') && !t.starts_with("-/") {
                     return None;
                 }
-                let top = top_dir(&norm_path(b, t, home))?;
+                let n = norm_path(b, t, home);
+                let Some(top) = top_dir(&n) else {
+                    // 뿌리째 — 링크를 풀 앞부분이 없다. 드라이브는 `d:/`로 낸다(`d:`는 그 드라이브의 지금 폴더라는 뜻이다)
+                    return root_by_dots(t, &n);
+                };
                 if path_start(t) && !t.starts_with('~') && !(fs.exists)(&top) {
                     return None;
                 }
@@ -7076,7 +7094,11 @@ fn fold_dots(p: &str) -> String {
         match seg {
             "" | "." => {}
             ".." => {
-                out.pop();
+                // Windows 드라이브(`c:`)는 뿌리다 — 커널처럼 `c:/..`도 `c:/`에 머문다. 예전엔 드라이브까지 접어, `..`을 넉넉히
+                // 붙인 경로(`x/../../../../users/u/.bashrc`)가 상대 경로로 풀려 보호 목록을 비껴갔다 (Windows CI 2026-12-29)
+                if !(cfg!(windows) && out.len() == 1 && is_drive(out[0])) {
+                    out.pop();
+                }
             }
             s => out.push(s),
         }
@@ -7833,6 +7855,21 @@ mod tests {
         )
     }
 
+    /// 시험 경로를 이 OS의 판정 꼴로 — Windows는 `/w/…`를 드라이브(`w:/…`)로 풀고 소문자로 본다(norm_join · fold_dots).
+    /// 가짜 파일 시스템(links · dir)과 사유 · 기록의 기대값에 쓴다 — 유닉스 꼴로만 적으면 Windows CI에서 어긋난다 (B351)
+    fn plat(p: &str) -> String {
+        if !cfg!(windows) {
+            return p.to_string();
+        }
+        let b = p.as_bytes();
+        let d = if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
+            format!("{}:{}", b[1] as char, &p[2..])
+        } else {
+            p.to_string()
+        };
+        d.to_lowercase()
+    }
+
     /// 시험용 환경 변수 — 비어 있다 (변수 풀기는 repo_guard_windows_places가 본다)
     fn no_var(_: &str) -> Option<String> {
         None
@@ -8583,7 +8620,10 @@ mod tests {
             "rm -rf /w/app/{-../}{-../}{-../}other",
             "echo x > {/dev/null,/home/u/.zshrc}",
         ] {
-            assert_eq!(bash(cmd), "deny", "{cmd}");
+            // Windows는 /w가 W: 드라이브라 `..`이 드라이브를 넘지 못한다 — `w:/home/u/.zshrc`는 홈이 아니라 그냥 밖이다(묻기).
+            // 드라이브를 넘는 `..`이 보호 목록에 닿는 것은 repo_guard_root_by_dots가 C: 경로로 본다
+            let want = if cfg!(windows) && cmd.starts_with("cp x{,/..") { "ask" } else { "deny" };
+            assert_eq!(bash(cmd), want, "{cmd}");
         }
         for cmd in [
             "cp README.md{,.bak}",
@@ -9013,7 +9053,8 @@ mod tests {
             // 밖 경로가 든 명령에서 모르는 대상을 지운다 — 거부
             ("S=build; echo /w/other | read S; rm -rf $S", "deny"),
             ("S=build; read -r S < f; rm -rf $S", "ask"),
-            ("S=build; unset S; rm -rf $S/x", "deny"),
+            // 두 글자 이름 — Windows에서 한 글자(`/x`)는 X: 드라이브 · `cmd /c` 같은 스위치와 가르지 못해 경로로 보지 않는다
+            ("S=build; unset S; rm -rf $S/xy", "deny"),
             ("S=build; printf -v S '%s' /w/other; rm -rf $S", "deny"),
             ("S=build; printf -v S '%s' x; rm -rf $S", "ask"),
             ("S=build; unset -f S; rm -rf $S", "allow"),
@@ -9574,7 +9615,7 @@ mod tests {
                 .unwrap_or_default()
                 .to_string()
         };
-        assert!(why("cd /w/app && git clean -fdx").contains("/w/app 는"), "{}", why("cd /w/app && git clean -fdx"));
+        assert!(why("cd /w/app && git clean -fdx").contains(&format!("{} 는", plat("/w/app"))), "{}", why("cd /w/app && git clean -fdx"));
         assert!(!why("git -C /w/app clean -fdx").contains("clean 는"));
         // 밖 저장소의 `git -C`는 그대로 거부한다
         assert_eq!(in_wt("git -C /w/other clean -fdx"), "deny");
@@ -9748,7 +9789,7 @@ mod tests {
         assert_eq!(bash("export GIT_WORK_TREE=~/Documents && git clean -fdx"), "deny");
         // 단계가 도는 자리가 밖 — 사유는 그 자리다
         let out = call_guard("cd /home/u/Documents && git clean -fdx");
-        assert!(out.contains("deny") && out.contains("/home/u/Documents"), "{out}");
+        assert!(out.contains("deny") && out.contains(&plat("/home/u/Documents")), "{out}");
         // 1-E · 1-F · 1-J 대상 꼴
         assert_eq!(bash("rm -rf -- -/../../../../Documents"), "deny");
         assert_eq!(bash("find -f/home/u/Documents -delete"), "deny");
@@ -9766,7 +9807,7 @@ mod tests {
         let linked = |cmd: &str| {
             let (base, sys) = guard_dirs();
             let (yes, same) = (|_: &str| true, |p: &str| p.to_string());
-            let out = |p: &str| Some(if p.starts_with("/w/app/") { vec!["/home/u/Documents".to_string()] } else { Vec::new() });
+            let out = |p: &str| Some(if p.starts_with(&plat("/w/app/")) { vec!["/home/u/Documents".to_string()] } else { Vec::new() });
             let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same, var: &no_var, worktrees: &no_wt, links: &out, dir: &not_dir };
             let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": "/w/app" });
             guard_kind(&repo_guard("/w/app", "/home/u", &base, &sys, &guard_locked(), &fs, &p, false))
@@ -9790,7 +9831,7 @@ mod tests {
         let on_the_way = |cmd: &str| {
             let (base, sys) = guard_dirs();
             let (yes, same) = (|_: &str| true, |p: &str| p.to_string());
-            let out = |p: &str| Some(if p.starts_with("/w/app/") && glob_through(p) { vec!["/home/u/Documents".to_string()] } else { Vec::new() });
+            let out = |p: &str| Some(if p.starts_with(&plat("/w/app/")) && glob_through(p) { vec!["/home/u/Documents".to_string()] } else { Vec::new() });
             let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same, var: &no_var, worktrees: &no_wt, links: &out, dir: &not_dir };
             let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": "/w/app" });
             guard_kind(&repo_guard("/w/app", "/home/u", &base, &sys, &guard_locked(), &fs, &p, false))
@@ -9847,7 +9888,7 @@ mod tests {
             let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": "/w/app" });
             guard_kind(&repo_guard("/w/app", "/home/u", &base, &sys, &guard_locked(), &fs, &p, false))
         };
-        let real = |p: &str| p.starts_with("/w/app/") && !p.ends_with(".md");
+        let real = |p: &str| p.starts_with(&plat("/w/app/")) && !p.ends_with(".md");
         for (cmd, maybe, sure) in [
             // 첫 cd가 안 되면 `cd ../b`가 /w/b(밖)로 간다
             ("cd /w/app/sub/a && npm ci; cd ../b && npm test", "ask", "allow"),
@@ -9874,7 +9915,7 @@ mod tests {
         let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "cd /w/app/sub/a && npm ci; cd ../b && npm test" }, "cwd": "/w/app" });
         let out = repo_guard("/w/app", "/home/u", &base, &sys, &guard_locked(), &fs, &p, false).unwrap_or_default();
         let why = serde_json::from_str::<serde_json::Value>(&out).unwrap()["hookSpecificOutput"]["permissionDecisionReason"].to_string();
-        assert!(why.contains("/w/b 는") && !why.contains("test 는"), "{why}");
+        assert!(why.contains(&format!("{} 는", plat("/w/b"))) && !why.contains("test 는"), "{why}");
         // 반드시 되는 cd 뒤 `&&`의 대입은 늘 돈다 — 예전 값(모름)을 후보로 남기지 않는다
         let judge_sure = |cmd: &str| {
             let (base, sys) = guard_dirs();
@@ -9897,6 +9938,45 @@ mod tests {
         assert_eq!(ps("$d=Join-Path $HOME 'Documents'; Remove-Item $d -Recurse -Force"), "deny");
         assert_eq!(ps("$out='.\\out'; Remove-Item $out -Recurse"), "allow");
         assert_eq!(ps("$x = 'a' + 'b'; Remove-Item $x"), "ask", "식은 모른다");
+    }
+
+    /// B351 (Windows CI 2026-12-29) — `..`으로 닿은 뿌리는 뿌리째 밖이고, Windows 드라이브는 `..`으로 걷히지 않는다.
+    /// 저장소가 뿌리 바로 아래(`/app` · `D:\app`)면 `rm -rf ..`가 뿌리째 지운다. `..` 없는 `/c`(Windows 스위치)는 그대로 건너뛴다
+    #[test]
+    fn repo_guard_root_by_dots() {
+        let (base, sys) = guard_dirs();
+        let (yes, same) = (|_: &str| true, |p: &str| p.to_string());
+        let fs = GuardFs { exists: &yes, writable: &guard_writable, real: &same, var: &no_var, worktrees: &no_wt, links: &no_links, dir: &not_dir };
+        let judge_at = |root: &str, home: &str, locked: &[String], cmd: &str| {
+            let p = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": root });
+            guard_kind(&repo_guard(root, home, &base, &sys, locked, &fs, &p, false))
+        };
+        let (root, home) = if cfg!(windows) { ("D:/app", "C:/Users/u") } else { ("/app", "/home/u") };
+        let at_root = |cmd: &str| judge_at(root, home, &guard_locked(), cmd);
+        for cmd in ["rm -rf ..", "rm -rf ../..", "find -f.. -delete", "rm -rf -- -/../..", "cd .. && rm -rf app"] {
+            assert_eq!(at_root(cmd), "deny", "{cmd}");
+        }
+        assert_eq!(at_root("cp a.txt .."), "ask", "뿌리에 쓰기는 묻는다");
+        assert_eq!(at_root("ls .."), "allow", "뿌리 읽기는 된다");
+        assert_eq!(at_root("rm -rf build"), "allow");
+        assert_eq!(root_by_dots("..", "/"), Some("/".to_string()));
+        assert_eq!(root_by_dots("/", "/"), None, "`..` 없는 뿌리 낱말은 예전처럼 건너뛴다");
+        assert_eq!(root_by_dots("..", "d:"), Some("d:/".to_string()), "드라이브는 `d:/` — `d:`는 그 드라이브의 지금 폴더다");
+        assert_eq!(root_by_dots("../x", "/x"), None, "뿌리가 아니다");
+        if cfg!(windows) {
+            // 드라이브는 `..`으로 걷히지 않는다 — 넉넉한 `..`도 드라이브 뿌리에 머문다(예전엔 상대 경로 `x`가 됐다)
+            assert_eq!(fold_dots("c:/users/u/app/../../../../../x"), "c:/x");
+            assert_eq!(at_root("rm -rf ../../../.."), "deny");
+            assert_eq!(at_root("cmd /c dir"), "allow", "`/c`는 스위치다");
+            assert_eq!(at_root("robocopy src out /E"), "allow");
+            // 넉넉한 `..`으로 보호 목록에 닿는다 — 예전엔 `users/u/.bashrc`로 풀려 거부가 묻기로 떨어졌다
+            let locked = vec!["C:/Users/u/.bashrc".to_string()];
+            let in_home = |cmd: &str| judge_at("C:/Users/u/app", "C:/Users/u", &locked, cmd);
+            assert_eq!(in_home("cp x ../../../../../Users/u/.bashrc"), "deny");
+            assert_eq!(in_home("cp x ../.bashrc"), "deny");
+        } else {
+            assert_eq!(fold_dots("/a/b/../../../../x"), "/x");
+        }
     }
 
     /// B 점검 3차 (2026-12-28) — 붙은 옵션 값 · PowerShell 대상 낱말 · git 설정 · 작업 트리 · 단계 자리
@@ -10025,10 +10105,12 @@ mod tests {
             assert_eq!(judge("Write", "/w/app", "/home/u/.ZSHRC", &no_var, &no_wt), "deny");
         }
         // 링크 너머 `..` — 저장소 안 ws가 /w/elsewhere를 가리킨다. 커널은 링크를 먼저 따른다
-        let real = |p: &str| p.replacen("/w/app/ws", "/w/elsewhere", 1);
-        assert_eq!(norm_real("/w/app", "ws/../x", "/home/u", &real), "/w/x");
-        assert_eq!(norm_real("/w/app", "src/../x", "/home/u", &real), "/w/app/x");
-        assert_eq!(norm_real("/w/app/ws", "../x", "/home/u", &real), "/w/x");
+        // Windows는 경로 API(GetFullPathName)처럼 `..`을 글자로 먼저 접는다 — 정션 너머 `..`도 글자다 (norm_real)
+        let real = |p: &str| p.replacen(&plat("/w/app/ws"), &plat("/w/elsewhere"), 1);
+        let over = if cfg!(windows) { plat("/w/app/x") } else { "/w/x".to_string() };
+        assert_eq!(norm_real("/w/app", "ws/../x", "/home/u", &real), over);
+        assert_eq!(norm_real("/w/app", "src/../x", "/home/u", &real), plat("/w/app/x"));
+        assert_eq!(norm_real("/w/app/ws", "../x", "/home/u", &real), over);
         // 코드 글 속 열기 모드 글자가 붙은 경로 (B 발견 a) — 해석기 코드 속 보호 목록이라 묻는다
         assert_eq!(bash(r#"perl -e 'open(F,">>/home/u/.zshrc"); print F 1'"#), "ask");
         assert_eq!(bash(r#"node -e "fs.writeFileSync('>/home/u/.zshrc','x')""#), "ask");
@@ -10318,13 +10400,13 @@ mod tests {
             (v.is_some(), at)
         };
         let bash = |cmd: &str| at(serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": "/w/app" }));
-        assert_eq!(bash("echo x > ../other/a.txt"), (true, Some("/w/other/a.txt".into())));
-        assert_eq!(bash("cp README.md /w/other/docs/"), (true, Some("/w/other/docs".into())));
-        assert_eq!(bash("cd /w/other && touch a"), (true, Some("/w/other".into())));
+        assert_eq!(bash("echo x > ../other/a.txt"), (true, Some(plat("/w/other/a.txt"))));
+        assert_eq!(bash("cp README.md /w/other/docs/"), (true, Some(plat("/w/other/docs"))));
+        assert_eq!(bash("cd /w/other && touch a"), (true, Some(plat("/w/other"))));
         assert_eq!(bash("rm -rf /w/other"), (true, None), "거부에는 적지 않는다");
         assert_eq!(bash("ls /w/other"), (false, None));
         let edit = at(serde_json::json!({ "tool_name": "Edit", "tool_input": { "file_path": "/w/other/b.ts" }, "cwd": "/w/app" }));
-        assert_eq!(edit, (true, Some("/w/other/b.ts".into())));
+        assert_eq!(edit, (true, Some(plat("/w/other/b.ts"))));
     }
 
     /// [이 폴더 같이 쓰기]의 후보 (경계 작업 10번) — git 저장소면 그 맨 위, 아니면 가까운 있는 폴더. 넓거나 위험한 곳은 없다

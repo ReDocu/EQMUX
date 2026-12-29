@@ -235,7 +235,8 @@ export function Dashboard() {
   const respond = async (s: Session, seen: PendingTool, allow: boolean, forRun = false) => {
     setAnswering(s.id);
     const r = await approvalRespond(s.id, seen, allow, forRun).finally(() => setAnswering(undefined));
-    // 훅이 받았다 — 그래도 페인에서 같은 순간 먼저 답했으면 그 답이 이긴다(엔진 규칙). 눌렀다는 것만은 알린다 (훅 점검 1번)
+    // 훅이 받았다 — 그래도 페인에서 같은 순간 먼저 답했으면 그 답이 이긴다(엔진 규칙). 눌렀다는 것만은 알린다 (훅 점검 1번).
+    // 전한 것은 성공 모양이다 — notify의 기본값은 오류라 빠뜨리면 빨간 '!'로 떠 실패처럼 보였다 (B350)
     if (r.ok)
       return notify(
         t(
@@ -245,6 +246,7 @@ export function Dashboard() {
               ? "허용을 보냈습니다 — 페인에서 먼저 답했다면 그 답이 이깁니다"
               : "거부를 보냈습니다 — 페인에서 먼저 답했다면 그 답이 이깁니다",
         ),
+        "ok",
       );
     notDelivered(s, r.reason);
   };
@@ -277,10 +279,10 @@ export function Dashboard() {
     setAnswering(s.id);
     const r = await approvalRespond(s.id, seen, true, false, dir).finally(() => setAnswering(undefined));
     if (!r.ok) return notDelivered(s, r.reason);
-    if (!r.shared) return notify(t("허용을 보냈습니다 — 페인에서 먼저 답했다면 그 답이 이깁니다"));
+    if (!r.shared) return notify(t("허용을 보냈습니다 — 페인에서 먼저 답했다면 그 답이 이깁니다"), "ok");
     const cur = settings().boundaryAllow;
     if (!cur.includes(r.shared)) updateSettings({ boundaryAllow: [...cur, r.shared] });
-    notify(tf("허용했고, 같이 써도 되는 폴더에 넣었습니다: {dir} — 설정 › 보안에서 뺄 수 있습니다", { dir: r.shared }));
+    notify(tf("허용했고, 같이 써도 되는 폴더에 넣었습니다: {dir} — 설정 › 보안에서 뺄 수 있습니다", { dir: r.shared }), "ok");
   };
   // 승인함 (0.6 §13-4) — waiting은 모든 워크스페이스에서(닫아 둔 팀도 기다린다), dead는 열린 것만. 기다린 순
   const waitingAll = () => sessions().filter((s) => s.status === "waiting");
